@@ -1327,12 +1327,15 @@ def _capture_rms_broker_limits(driver: webdriver.Chrome, exchange: str) -> tuple
         time.sleep(0.7)
         key = "max capital buy cse" if exchange.upper() == "CSE" else "max capital buy dse"
         vals = driver.execute_script(
-            "var key=arguments[0], rows=Array.from(document.querySelectorAll('tr,.row'));"
-            "for(var i=0;i<rows.length;i++){ var txt=(rows[i].innerText||'').toLowerCase();"
-            "  if(txt.indexOf(key)!==-1){ var inps=rows[i].querySelectorAll('input[type=text],input[type=number]');"
-            "    var init=inps.length>0?inps[0].value:'0', nums=(rows[i].innerText||'').match(/[0-9,]+(?:\\.[0-9]+)?/g)||[];"
-            "    return [init, nums.length>=2?nums[nums.length-2]:'0', nums.length>=1?nums[nums.length-1]:'0']; } }"
-            "return ['0','0','0'];", key
+            "var key=arguments[0], best=null, els=Array.from(document.querySelectorAll('tr, div'));"
+            "for(var i=0;i<els.length;i++){ var txt=(els[i].innerText||'').trim(); var low=txt.toLowerCase();"
+            "  if(low.indexOf(key)!==-1 && txt.length<260 && els[i].querySelector('input')){"
+            "    if(!best || txt.length<(best.innerText||'').length) best=els[i]; } }"
+            "if(!best) return ['0','0','0'];"
+            "var inps=best.querySelectorAll('input[type=text],input[type=number],input:not([type=checkbox]):not([type=hidden])');"
+            "var init=inps.length>0?inps[0].value:'0', tail=best.innerText.slice(best.innerText.toLowerCase().indexOf(key)+key.length);"
+            "var nums=tail.match(/[0-9,]+(?:\\.[0-9]+)?/g)||[];"
+            "return [init, nums.length>=2?nums[nums.length-2]:'0', nums.length>=1?nums[nums.length-1]:'0'];", key
         )
         return tuple(oms_dashboard.parse_num_safe(str(v)) for v in vals[:3])  # type: ignore[return-value]
     except Exception:
@@ -1348,7 +1351,9 @@ def run_broker_limit_pre_post_trade_audit(driver: webdriver.Chrome) -> None:
     sym = (config.read_line_with_timeout("Target Symbol (ENTER=GP): ", "GP") or "GP").strip().upper()
     cln = (config.read_line_with_timeout("Target BUY Client (ENTER=23986): ", "23986") or "23986").strip()
 
-    oms_dashboard.navigate_to_dashboard(driver)
+    if not oms_dashboard.navigate_to_dashboard(driver):
+        driver.execute_script("var h=document.querySelector('[data-link=\"home\"]'); if(h) h.click();")
+    time.sleep(1.5)
     oms_dashboard.wait_for_dashboard_ready(driver, 8)
     dash_before = oms_dashboard.capture_snapshot(driver, "BROKER_LIMIT_BEFORE")
     rms_before = _capture_rms_broker_limits(driver, ex)
@@ -1364,7 +1369,9 @@ def run_broker_limit_pre_post_trade_audit(driver: webdriver.Chrome) -> None:
     eff_price = oms_trade.last_accepted_price if oms_trade.last_accepted_price > 0 else rate
     time.sleep(2.0)
 
-    oms_dashboard.navigate_to_dashboard(driver)
+    if not oms_dashboard.navigate_to_dashboard(driver):
+        driver.execute_script("var h=document.querySelector('[data-link=\"home\"]'); if(h) h.click();")
+    time.sleep(1.5)
     oms_dashboard.wait_for_dashboard_ready(driver, 8)
     dash_after = oms_dashboard.capture_snapshot(driver, "BROKER_LIMIT_AFTER")
     rms_after = _capture_rms_broker_limits(driver, ex)

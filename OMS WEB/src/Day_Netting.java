@@ -4965,16 +4965,18 @@ public class Day_Netting {
             String rowKey = "CSE".equalsIgnoreCase(exchange) ? "max capital buy cse" : "max capital buy dse";
             @SuppressWarnings("unchecked")
             List<Object> vals = (List<Object>) js.executeScript(
-                "var key=arguments[0], rows=Array.from(document.querySelectorAll('tr, .row'));" +
-                "for(var i=0;i<rows.length;i++){ var txt=(rows[i].innerText||'').toLowerCase();" +
-                "  if(txt.indexOf(key)!==-1){" +
-                "    var inps=rows[i].querySelectorAll('input[type=text],input[type=number]');" +
-                "    var init=inps.length>0?inps[0].value:'0';" +
-                "    var nums=(rows[i].innerText||'').match(/[0-9,]+(?:\\.[0-9]+)?/g)||[];" +
-                "    var dayOrd=nums.length>=2?nums[nums.length-2]:'0', rem=nums.length>=1?nums[nums.length-1]:'0';" +
-                "    return [init, dayOrd, rem];" +
+                "var key=arguments[0], best=null, els=Array.from(document.querySelectorAll('tr, div'));" +
+                "for(var i=0;i<els.length;i++){ var txt=(els[i].innerText||'').trim(); var low=txt.toLowerCase();" +
+                "  if(low.indexOf(key)!==-1 && txt.length<260 && els[i].querySelector('input')){" +
+                "    if(!best || txt.length < (best.innerText||'').length) best=els[i];" +
                 "  }" +
-                "} return ['0','0','0'];", rowKey);
+                "}" +
+                "if(!best) return ['0','0','0'];" +
+                "var inps=best.querySelectorAll('input[type=text],input[type=number],input:not([type=checkbox]):not([type=hidden])');" +
+                "var init=inps.length>0?inps[0].value:'0';" +
+                "var tail=best.innerText.slice(best.innerText.toLowerCase().indexOf(key)+key.length);" +
+                "var nums=tail.match(/[0-9,]+(?:\\.[0-9]+)?/g)||[];" +
+                "return [init, nums.length>=2?nums[nums.length-2]:'0', nums.length>=1?nums[nums.length-1]:'0'];", rowKey);
             if (vals != null && vals.size() >= 3) {
                 return new double[]{
                     OMSweb_DashboardAudit.parseNumSafe(String.valueOf(vals.get(0))),
@@ -4999,9 +5001,16 @@ public class Day_Netting {
         System.out.print("Target BUY Client (ENTER=23986): ");
         String client = readLineWithIdleWatchdog(driver, sc, "23986", 120).trim();
         if (client.isEmpty()) client = "23986";
+        runBrokerLimitPrePostTradeAudit(driver, exchange, symbol, client);
+    }
+
+    public static void runBrokerLimitPrePostTradeAudit(WebDriver driver, String exchange, String symbol, String client) throws InterruptedException {
 
         // 1. BEFORE Snapshot (Dashboard + RMS Broker Limits)
-        OMSweb_DashboardAudit.navigateToDashboard(driver);
+        if (!OMSweb_DashboardAudit.navigateToDashboard(driver)) {
+            ((JavascriptExecutor) driver).executeScript("var h=document.querySelector('[data-link=\"home\"]'); if(h) h.click();");
+        }
+        Thread.sleep(1500);
         OMSweb_DashboardAudit.waitForDashboardReady(driver, 8);
         OMSweb_DashboardAudit.DashboardSnapshot dashBefore = OMSweb_DashboardAudit.captureSnapshot(driver, "BROKER_LIMIT_BEFORE");
         double[] rmsBefore = captureRmsBrokerLimits(driver, exchange);
@@ -5013,18 +5022,24 @@ public class Day_Netting {
         System.out.printf("[BEFORE %s] RMS Limits: Initial=%,.2f | DayOrder=%,.2f | Remaining=%,.2f%n", exchange, rmsBefore[0], rmsBefore[1], rmsBefore[2]);
 
         // 2. Execute 1 Live BUY Trade
+        String prevEx = OMSweb_Trade.activeExchange;
+        OMSweb_Trade.activeExchange = exchange;
         WebDriverWait wait = new WebDriverWait(driver, Duration.ofSeconds(10));
         OMSweb_Trade.navigateToTradePage(driver, wait);
         OMSweb_Trade.selectExchangeInModal(driver, exchange);
         double rate = OMSweb_Trade.fetchPriceLtpOrYcp(driver, wait, symbol, exchange);
         if (rate <= 0) rate = 100.0;
         OMSweb_Trade.placeTradeOrderDirect(driver, wait, "BUY", client, symbol, 1, rate);
+        OMSweb_Trade.activeExchange = prevEx;
+        Thread.sleep(2500);
         boolean placed = OMSweb_Trade.hasLatestOrderInTerminal(driver, client, symbol);
         double effectivePrice = OMSweb_Trade.lastAcceptedPrice > 0 ? OMSweb_Trade.lastAcceptedPrice : rate;
-        Thread.sleep(2000);
 
         // 3. AFTER Snapshot (Dashboard + RMS Broker Limits)
-        OMSweb_DashboardAudit.navigateToDashboard(driver);
+        if (!OMSweb_DashboardAudit.navigateToDashboard(driver)) {
+            ((JavascriptExecutor) driver).executeScript("var h=document.querySelector('[data-link=\"home\"]'); if(h) h.click();");
+        }
+        Thread.sleep(1500);
         OMSweb_DashboardAudit.waitForDashboardReady(driver, 8);
         OMSweb_DashboardAudit.DashboardSnapshot dashAfter = OMSweb_DashboardAudit.captureSnapshot(driver, "BROKER_LIMIT_AFTER");
         double[] rmsAfter = captureRmsBrokerLimits(driver, exchange);

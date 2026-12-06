@@ -173,7 +173,7 @@ public class OMSweb_DashboardAudit {
         try {
             JavascriptExecutor js = (JavascriptExecutor) driver;
             Object res = js.executeScript(
-                "var l = document.querySelector('a[data-link=\"home\"], a[href=\"/home\"], a[href=\"/\"]');\n" +
+                "var l = document.querySelector('[data-link=\"home\"], a[data-link=\"home\"], a[href=\"/home\"], a[href=\"/\"]');\n" +
                 "if (l) {\n" +
                 "    if (window.jQuery) window.jQuery(l).trigger('click');\n" +
                 "    l.click();\n" +
