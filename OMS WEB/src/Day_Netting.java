@@ -4946,6 +4946,111 @@ public class Day_Netting {
         runNetting9ScenarioMatrix(driver, cfg);
     }
 
+    private static double[] captureRmsBrokerLimits(WebDriver driver, String exchange) {
+        // Returns [initialLimit, dayOrder, remaining] for Max Capital Buy DSE/CSE on RMS -> Broker -> Limits
+        try {
+            JavascriptExecutor js = (JavascriptExecutor) driver;
+            js.executeScript(
+                "var el=document.querySelector('[data-link=\"rms/rms_ccd\"]'); if(el) el.click();"
+            );
+            Thread.sleep(1200);
+            js.executeScript(
+                "var b=Array.from(document.querySelectorAll('[role=tab],.nav-tabs .nav-link,.nav-pills .nav-link,a,button')).find(function(x){return (x.innerText||'').trim().toLowerCase()==='broker';}); if(b) b.click();"
+            );
+            Thread.sleep(800);
+            js.executeScript(
+                "var l=Array.from(document.querySelectorAll('[role=tab],.nav-tabs .nav-link,.nav-pills .nav-link,a,button')).find(function(x){return (x.innerText||'').trim().toLowerCase()==='limits';}); if(l) l.click();"
+            );
+            Thread.sleep(700);
+            String rowKey = "CSE".equalsIgnoreCase(exchange) ? "max capital buy cse" : "max capital buy dse";
+            @SuppressWarnings("unchecked")
+            List<Object> vals = (List<Object>) js.executeScript(
+                "var key=arguments[0], rows=Array.from(document.querySelectorAll('tr, .row'));" +
+                "for(var i=0;i<rows.length;i++){ var txt=(rows[i].innerText||'').toLowerCase();" +
+                "  if(txt.indexOf(key)!==-1){" +
+                "    var inps=rows[i].querySelectorAll('input[type=text],input[type=number]');" +
+                "    var init=inps.length>0?inps[0].value:'0';" +
+                "    var nums=(rows[i].innerText||'').match(/[0-9,]+(?:\\.[0-9]+)?/g)||[];" +
+                "    var dayOrd=nums.length>=2?nums[nums.length-2]:'0', rem=nums.length>=1?nums[nums.length-1]:'0';" +
+                "    return [init, dayOrd, rem];" +
+                "  }" +
+                "} return ['0','0','0'];", rowKey);
+            if (vals != null && vals.size() >= 3) {
+                return new double[]{
+                    OMSweb_DashboardAudit.parseNumSafe(String.valueOf(vals.get(0))),
+                    OMSweb_DashboardAudit.parseNumSafe(String.valueOf(vals.get(1))),
+                    OMSweb_DashboardAudit.parseNumSafe(String.valueOf(vals.get(2)))
+                };
+            }
+        } catch (Exception ignored) {}
+        return new double[]{0.0, 0.0, 0.0};
+    }
+
+    public static void runBrokerLimitPrePostTradeAudit(WebDriver driver, Scanner sc) throws InterruptedException {
+        System.out.println("\n=================================================================================");
+        System.out.println("  4. BROKER LIMIT PRE / POST TRADE AUDIT (BEFORE & AFTER TRADE MATCH CHECK)     ");
+        System.out.println("=================================================================================");
+        System.out.print("Target Exchange (DSE/CSE, ENTER=DSE): ");
+        String exchange = readLineWithIdleWatchdog(driver, sc, "DSE", 120).trim().toUpperCase();
+        if (!"CSE".equals(exchange)) exchange = "DSE";
+        System.out.print("Target Symbol (ENTER=GP): ");
+        String symbol = readLineWithIdleWatchdog(driver, sc, "GP", 120).trim().toUpperCase();
+        if (symbol.isEmpty()) symbol = "GP";
+        System.out.print("Target BUY Client (ENTER=23986): ");
+        String client = readLineWithIdleWatchdog(driver, sc, "23986", 120).trim();
+        if (client.isEmpty()) client = "23986";
+
+        // 1. BEFORE Snapshot (Dashboard + RMS Broker Limits)
+        OMSweb_DashboardAudit.navigateToDashboard(driver);
+        OMSweb_DashboardAudit.waitForDashboardReady(driver, 8);
+        OMSweb_DashboardAudit.DashboardSnapshot dashBefore = OMSweb_DashboardAudit.captureSnapshot(driver, "BROKER_LIMIT_BEFORE");
+        double[] rmsBefore = captureRmsBrokerLimits(driver, exchange);
+        double dUsedBefore = OMSweb_DashboardAudit.parseNumSafe("CSE".equals(exchange) ? dashBefore.brokerLimit.cseUsed : dashBefore.brokerLimit.dseUsed);
+        double dRemBefore = OMSweb_DashboardAudit.parseNumSafe("CSE".equals(exchange) ? dashBefore.brokerLimit.cseRemaining : dashBefore.brokerLimit.dseRemaining);
+        double dTotBefore = OMSweb_DashboardAudit.parseNumSafe("CSE".equals(exchange) ? dashBefore.brokerLimit.cseTotal : dashBefore.brokerLimit.dseTotal);
+
+        System.out.printf("[BEFORE %s] Dashboard: Total=%,.2f | Used=%,.2f | Remaining=%,.2f%n", exchange, dTotBefore, dUsedBefore, dRemBefore);
+        System.out.printf("[BEFORE %s] RMS Limits: Initial=%,.2f | DayOrder=%,.2f | Remaining=%,.2f%n", exchange, rmsBefore[0], rmsBefore[1], rmsBefore[2]);
+
+        // 2. Execute 1 Live BUY Trade
+        WebDriverWait wait = new WebDriverWait(driver, Duration.ofSeconds(10));
+        OMSweb_Trade.navigateToTradePage(driver, wait);
+        OMSweb_Trade.selectExchangeInModal(driver, exchange);
+        double rate = OMSweb_Trade.fetchPriceLtpOrYcp(driver, wait, symbol, exchange);
+        if (rate <= 0) rate = 100.0;
+        OMSweb_Trade.placeTradeOrderDirect(driver, wait, "BUY", client, symbol, 1, rate);
+        boolean placed = OMSweb_Trade.hasLatestOrderInTerminal(driver, client, symbol);
+        double effectivePrice = OMSweb_Trade.lastAcceptedPrice > 0 ? OMSweb_Trade.lastAcceptedPrice : rate;
+        Thread.sleep(2000);
+
+        // 3. AFTER Snapshot (Dashboard + RMS Broker Limits)
+        OMSweb_DashboardAudit.navigateToDashboard(driver);
+        OMSweb_DashboardAudit.waitForDashboardReady(driver, 8);
+        OMSweb_DashboardAudit.DashboardSnapshot dashAfter = OMSweb_DashboardAudit.captureSnapshot(driver, "BROKER_LIMIT_AFTER");
+        double[] rmsAfter = captureRmsBrokerLimits(driver, exchange);
+        double dUsedAfter = OMSweb_DashboardAudit.parseNumSafe("CSE".equals(exchange) ? dashAfter.brokerLimit.cseUsed : dashAfter.brokerLimit.dseUsed);
+        double dRemAfter = OMSweb_DashboardAudit.parseNumSafe("CSE".equals(exchange) ? dashAfter.brokerLimit.cseRemaining : dashAfter.brokerLimit.dseRemaining);
+        double dTotAfter = OMSweb_DashboardAudit.parseNumSafe("CSE".equals(exchange) ? dashAfter.brokerLimit.cseTotal : dashAfter.brokerLimit.dseTotal);
+
+        double deltaDashUsed = dUsedAfter - dUsedBefore;
+        double deltaDashRem = dRemBefore - dRemAfter;
+        double deltaRmsDayOrd = rmsAfter[1] - rmsBefore[1];
+        double deltaRmsRem = rmsBefore[2] - rmsAfter[2];
+        boolean dashMathOk = Math.abs((dTotAfter - dUsedAfter) - dRemAfter) <= 1.5;
+        boolean deltaMatch = placed && (Math.abs(deltaDashUsed - effectivePrice) <= 1.5 || Math.abs(deltaRmsDayOrd - effectivePrice) <= 1.5);
+        boolean dashVsRmsMatch = Math.abs(deltaDashUsed - deltaRmsDayOrd) <= 1.5;
+
+        System.out.println("\n================ [BROKER LIMIT MATCH VERIFICATION] ================");
+        System.out.printf("Trade Placed : %s (BUY %s x 1 @ %,.2f %s)%n", placed, symbol, effectivePrice, exchange);
+        System.out.printf("Dashboard    : Total=%,.2f | Used: %,.2f -> %,.2f (Delta +%,.2f) | Rem: %,.2f -> %,.2f (Delta -%,.2f)%n",
+                dTotAfter, dUsedBefore, dUsedAfter, deltaDashUsed, dRemBefore, dRemAfter, deltaDashRem);
+        System.out.printf("RMS Limits   : Initial=%,.2f | DayOrder: %,.2f -> %,.2f (Delta +%,.2f) | Rem: %,.2f -> %,.2f (Delta -%,.2f)%n",
+                rmsAfter[0], rmsBefore[1], rmsAfter[1], deltaRmsDayOrd, rmsBefore[2], rmsAfter[2], deltaRmsRem);
+        System.out.printf("Checks       : Total-Used==Rem: %s | Delta==OrderValue: %s | Dashboard==RMS Delta: %s%n",
+                dashMathOk ? "PASS" : "FAIL", deltaMatch ? "PASS" : "MISMATCH", dashVsRmsMatch ? "PASS" : "MISMATCH");
+        System.out.println("===================================================================");
+    }
+
     public static void main(WebDriver driver, Scanner sc) throws InterruptedException {
         if (driver == null) return;
         System.out.println("\n=======================================================");
@@ -4958,13 +5063,14 @@ public class Day_Netting {
             System.out.println("  1. Normal Netting & 6 Widgets Live Report & Comparison");
             System.out.println("  2. All Configure Settings (RMS & Netting Settings)");
             System.out.println("  3. Day Netting Suite (None, Individual, Cross), All Widgets Report & Comparison & Compliance Matrix");
+            System.out.println("  4. Broker Limit Pre/Post Trade Check (Verify Before & After Trade Match)");
             System.out.println("  0. Return to Main Menu");
             String choice = "";
             if (isCi) {
                 choice = "1";
                 System.out.println("\n[DOCKER AUTOMATE MODE] Automatically selected Day Netting option: 1");
             } else {
-                System.out.print("Enter Choice (0-3, ENTER=1): ");
+                System.out.print("Enter Choice (0-4, ENTER=1): ");
                 choice = readLineWithIdleWatchdog(driver, sc, "1", 300);
             }
             if ("0".equals(choice) || "exit".equalsIgnoreCase(choice)) {
@@ -4977,8 +5083,10 @@ public class Day_Netting {
                 runAllConfigureSettingsMenu(driver, sc);
             } else if ("3".equals(choice) || "suite".equalsIgnoreCase(choice) || "matrix".equalsIgnoreCase(choice)) {
                 runDayNettingSuiteMenu(driver, sc);
+            } else if ("4".equals(choice) || "brokerlimit".equalsIgnoreCase(choice)) {
+                runBrokerLimitPrePostTradeAudit(driver, sc);
             } else {
-                System.out.printf("[INVALID SELECTION] '%s' is not recognized. Please choose 0-3.%n", choice);
+                System.out.printf("[INVALID SELECTION] '%s' is not recognized. Please choose 0-4.%n", choice);
                 continue;
             }
             if (isCi) {

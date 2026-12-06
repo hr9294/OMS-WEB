@@ -1316,6 +1316,79 @@ def _run_day_netting_suite_menu(driver: webdriver.Chrome) -> None:
     run_netting_9_scenario_matrix(driver, cfg)
 
 
+def _capture_rms_broker_limits(driver: webdriver.Chrome, exchange: str) -> tuple[float, float, float]:
+    import oms_dashboard
+    try:
+        driver.execute_script("var el=document.querySelector('[data-link=\"rms/rms_ccd\"]'); if(el) el.click();")
+        time.sleep(1.2)
+        driver.execute_script("var b=Array.from(document.querySelectorAll('[role=tab],.nav-tabs .nav-link,.nav-pills .nav-link,a,button')).find(function(x){return (x.innerText||'').trim().toLowerCase()==='broker';}); if(b) b.click();")
+        time.sleep(0.8)
+        driver.execute_script("var l=Array.from(document.querySelectorAll('[role=tab],.nav-tabs .nav-link,.nav-pills .nav-link,a,button')).find(function(x){return (x.innerText||'').trim().toLowerCase()==='limits';}); if(l) l.click();")
+        time.sleep(0.7)
+        key = "max capital buy cse" if exchange.upper() == "CSE" else "max capital buy dse"
+        vals = driver.execute_script(
+            "var key=arguments[0], rows=Array.from(document.querySelectorAll('tr,.row'));"
+            "for(var i=0;i<rows.length;i++){ var txt=(rows[i].innerText||'').toLowerCase();"
+            "  if(txt.indexOf(key)!==-1){ var inps=rows[i].querySelectorAll('input[type=text],input[type=number]');"
+            "    var init=inps.length>0?inps[0].value:'0', nums=(rows[i].innerText||'').match(/[0-9,]+(?:\\.[0-9]+)?/g)||[];"
+            "    return [init, nums.length>=2?nums[nums.length-2]:'0', nums.length>=1?nums[nums.length-1]:'0']; } }"
+            "return ['0','0','0'];", key
+        )
+        return tuple(oms_dashboard.parse_num_safe(str(v)) for v in vals[:3])  # type: ignore[return-value]
+    except Exception:
+        return (0.0, 0.0, 0.0)
+
+
+def run_broker_limit_pre_post_trade_audit(driver: webdriver.Chrome) -> None:
+    import oms_dashboard, oms_trade
+    print("\n=== 4. BROKER LIMIT PRE / POST TRADE CHECK (BEFORE & AFTER MATCH) ===")
+    ex = (config.read_line_with_timeout("Target Exchange (DSE/CSE, ENTER=DSE): ", "DSE") or "DSE").strip().upper()
+    if ex not in ("DSE", "CSE"):
+        ex = "DSE"
+    sym = (config.read_line_with_timeout("Target Symbol (ENTER=GP): ", "GP") or "GP").strip().upper()
+    cln = (config.read_line_with_timeout("Target BUY Client (ENTER=23986): ", "23986") or "23986").strip()
+
+    oms_dashboard.navigate_to_dashboard(driver)
+    oms_dashboard.wait_for_dashboard_ready(driver, 8)
+    dash_before = oms_dashboard.capture_snapshot(driver, "BROKER_LIMIT_BEFORE")
+    rms_before = _capture_rms_broker_limits(driver, ex)
+    bl_b = dash_before["broker_limit"]
+    d_tot_b = oms_dashboard.parse_num_safe(bl_b["cse_total"] if ex == "CSE" else bl_b["dse_total"])
+    d_used_b = oms_dashboard.parse_num_safe(bl_b["cse_used"] if ex == "CSE" else bl_b["dse_used"])
+    d_rem_b = oms_dashboard.parse_num_safe(bl_b["cse_remaining"] if ex == "CSE" else bl_b["dse_remaining"])
+    print(f"[BEFORE {ex}] Dashboard: Total={d_tot_b:,.2f} | Used={d_used_b:,.2f} | Rem={d_rem_b:,.2f}")
+    print(f"[BEFORE {ex}] RMS Limits: Initial={rms_before[0]:,.2f} | DayOrder={rms_before[1]:,.2f} | Rem={rms_before[2]:,.2f}")
+
+    rate = oms_trade.fetch_price_ltp_or_ycp(driver, sym, ex) or 100.0
+    placed = oms_trade.place_order(driver, "BUY", cln, sym, 1, rate, ex)
+    eff_price = oms_trade.last_accepted_price if oms_trade.last_accepted_price > 0 else rate
+    time.sleep(2.0)
+
+    oms_dashboard.navigate_to_dashboard(driver)
+    oms_dashboard.wait_for_dashboard_ready(driver, 8)
+    dash_after = oms_dashboard.capture_snapshot(driver, "BROKER_LIMIT_AFTER")
+    rms_after = _capture_rms_broker_limits(driver, ex)
+    bl_a = dash_after["broker_limit"]
+    d_tot_a = oms_dashboard.parse_num_safe(bl_a["cse_total"] if ex == "CSE" else bl_a["dse_total"])
+    d_used_a = oms_dashboard.parse_num_safe(bl_a["cse_used"] if ex == "CSE" else bl_a["dse_used"])
+    d_rem_a = oms_dashboard.parse_num_safe(bl_a["cse_remaining"] if ex == "CSE" else bl_a["dse_remaining"])
+
+    d_delta_used = d_used_a - d_used_b
+    d_delta_rem = d_rem_b - d_rem_a
+    r_delta_ord = rms_after[1] - rms_before[1]
+    r_delta_rem = rms_before[2] - rms_after[2]
+    math_ok = abs((d_tot_a - d_used_a) - d_rem_a) <= 1.5
+    delta_ok = placed and (abs(d_delta_used - eff_price) <= 1.5 or abs(r_delta_ord - eff_price) <= 1.5)
+    dash_rms_ok = abs(d_delta_used - r_delta_ord) <= 1.5
+
+    print("\n================ [BROKER LIMIT MATCH VERIFICATION] ================")
+    print(f"Trade Placed : {placed} (BUY {sym} x 1 @ {eff_price:,.2f} {ex})")
+    print(f"Dashboard    : Used {d_used_b:,.2f} -> {d_used_a:,.2f} (+{d_delta_used:,.2f}) | Rem {d_rem_b:,.2f} -> {d_rem_a:,.2f} (-{d_delta_rem:,.2f})")
+    print(f"RMS Limits   : DayOrd {rms_before[1]:,.2f} -> {rms_after[1]:,.2f} (+{r_delta_ord:,.2f}) | Rem {rms_before[2]:,.2f} -> {rms_after[2]:,.2f} (-{r_delta_rem:,.2f})")
+    print(f"Checks       : Total-Used==Rem: {'PASS' if math_ok else 'FAIL'} | Delta==OrderValue: {'PASS' if delta_ok else 'MISMATCH'} | Dashboard==RMS Delta: {'PASS' if dash_rms_ok else 'MISMATCH'}")
+    print("===================================================================")
+
+
 def run_day_netting_console(driver: webdriver.Chrome) -> None:
     if not driver:
         run_all_netting_tests()
@@ -1326,8 +1399,9 @@ def run_day_netting_console(driver: webdriver.Chrome) -> None:
         print("  1. Normal Netting & 6 Widgets Live Report & Comparison")
         print("  2. All Configure Settings (RMS & Netting Settings)")
         print("  3. Day Netting Suite (None, Individual, Cross), All Widgets Report & Comparison & Compliance Matrix")
+        print("  4. Broker Limit Pre/Post Trade Check (Verify Before & After Trade Match)")
         print("  0. Return to Main Menu")
-        ch = "1" if config.IS_CI else config.read_line_with_timeout("Enter Choice (0-3, ENTER=1): ", "1")
+        ch = "1" if config.IS_CI else config.read_line_with_timeout("Enter Choice (0-4, ENTER=1): ", "1")
         if ch == "0":
             break
         elif ch == "1":
@@ -1336,6 +1410,8 @@ def run_day_netting_console(driver: webdriver.Chrome) -> None:
             _run_all_configure_settings_menu(driver)
         elif ch == "3":
             _run_day_netting_suite_menu(driver)
+        elif ch == "4":
+            run_broker_limit_pre_post_trade_audit(driver)
         else:
             print(f"[INVALID] '{ch}' not recognized. Choose 0-3.")
         if config.IS_CI:
