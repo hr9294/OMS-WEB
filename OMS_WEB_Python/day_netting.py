@@ -3,6 +3,7 @@ UFTFAST OMS - DAY NETTING (SCRIP NETTING) ENGINE (Python Suite)
 Compact, modular port of Day_Netting.java delegating RMS mutations to rms.py
 and Stock File guards to oms_upload_data.py.
 """
+from dataclasses import dataclass
 from enum import Enum
 import sys
 import time
@@ -1316,6 +1317,178 @@ def _run_day_netting_suite_menu(driver: webdriver.Chrome) -> None:
     run_netting_9_scenario_matrix(driver, cfg)
 
 
+@dataclass
+class BrokerLimitState:
+    exchange: str
+    dash_total: float
+    dash_used: float
+    dash_remaining: float
+    rms_initial: float
+    rms_day_order: float
+    rms_remaining: float
+
+
+@dataclass(frozen=True)
+class NettingTradeLeg:
+    side: str
+    exchange: str
+    qty: int
+
+
+@dataclass(frozen=True)
+class BrokerLimitComboSpec:
+    combo_id: int
+    name: str
+    mode: NettingMode
+    dse_enabled: bool
+    cse_enabled: bool
+    legs: tuple[NettingTradeLeg, ...]
+
+
+@dataclass
+class BrokerLimitStepCheck:
+    combo_name: str
+    step_label: str
+    side: str
+    exchange: str
+    qty: int
+    price: float
+    order_value: float
+    trade_placed: bool
+    before: BrokerLimitState
+    after: BrokerLimitState
+    total_unchanged: bool
+    arithmetic_ok: bool
+    direction_ok: bool
+    dash_rms_sync_ok: bool
+    verdict: str
+
+
+def build_broker_limit_netting_combinations() -> list[BrokerLimitComboSpec]:
+    """All 10 netting trade combinations across NONE, INDIVIDUAL_EXCHANGE, and CROSS_EXCHANGE."""
+    return [
+        BrokerLimitComboSpec(1, "NONE | DSE: BUY -> SELL", NettingMode.NONE, False, False,
+                             (NettingTradeLeg("BUY", "DSE", 1), NettingTradeLeg("SELL", "DSE", 1))),
+        BrokerLimitComboSpec(2, "NONE | DSE: BUY -> BUY -> SELL", NettingMode.NONE, False, False,
+                             (NettingTradeLeg("BUY", "DSE", 2), NettingTradeLeg("BUY", "DSE", 1), NettingTradeLeg("SELL", "DSE", 2))),
+        BrokerLimitComboSpec(3, "INDIVIDUAL | DSE: BUY -> SELL", NettingMode.INDIVIDUAL_EXCHANGE, True, True,
+                             (NettingTradeLeg("BUY", "DSE", 2), NettingTradeLeg("SELL", "DSE", 2))),
+        BrokerLimitComboSpec(4, "INDIVIDUAL | DSE: BUY -> SELL -> BUY -> SELL", NettingMode.INDIVIDUAL_EXCHANGE, True, True,
+                             (NettingTradeLeg("BUY", "DSE", 2), NettingTradeLeg("SELL", "DSE", 1),
+                              NettingTradeLeg("BUY", "DSE", 1), NettingTradeLeg("SELL", "DSE", 2))),
+        BrokerLimitComboSpec(5, "INDIVIDUAL | DSE: SELL -> BUY (Sell-First)", NettingMode.INDIVIDUAL_EXCHANGE, True, True,
+                             (NettingTradeLeg("SELL", "DSE", 1), NettingTradeLeg("BUY", "DSE", 1))),
+        BrokerLimitComboSpec(6, "INDIVIDUAL | CSE: BUY -> SELL", NettingMode.INDIVIDUAL_EXCHANGE, True, True,
+                             (NettingTradeLeg("BUY", "CSE", 2), NettingTradeLeg("SELL", "CSE", 2))),
+        BrokerLimitComboSpec(7, "INDIVIDUAL | DSE+CSE: DSE BUY -> CSE BUY -> DSE SELL -> CSE SELL", NettingMode.INDIVIDUAL_EXCHANGE, True, True,
+                             (NettingTradeLeg("BUY", "DSE", 2), NettingTradeLeg("BUY", "CSE", 1),
+                              NettingTradeLeg("SELL", "DSE", 2), NettingTradeLeg("SELL", "CSE", 1))),
+        BrokerLimitComboSpec(8, "CROSS | DSE BUY -> CSE SELL", NettingMode.CROSS_EXCHANGE, True, True,
+                             (NettingTradeLeg("BUY", "DSE", 2), NettingTradeLeg("SELL", "CSE", 2))),
+        BrokerLimitComboSpec(9, "CROSS | CSE BUY -> DSE SELL", NettingMode.CROSS_EXCHANGE, True, True,
+                             (NettingTradeLeg("BUY", "CSE", 2), NettingTradeLeg("SELL", "DSE", 2))),
+        BrokerLimitComboSpec(10, "CROSS | DSE BUY -> CSE BUY -> CSE SELL -> DSE SELL", NettingMode.CROSS_EXCHANGE, True, True,
+                             (NettingTradeLeg("BUY", "DSE", 2), NettingTradeLeg("BUY", "CSE", 1),
+                              NettingTradeLeg("SELL", "CSE", 1), NettingTradeLeg("SELL", "DSE", 2))),
+    ]
+
+
+def evaluate_broker_limit_step(
+    combo_name: str, step_label: str, side: str, exchange: str,
+    qty: int, price: float, trade_placed: bool,
+    before: BrokerLimitState, after: BrokerLimitState,
+) -> BrokerLimitStepCheck:
+    """Checks: Total unchanged | BUY: Used+, Rem- | SELL: Used-, Rem+ | Total-Used==Rem | Dash==RMS."""
+    order_value = qty * price
+    d_dtot = after.dash_total - before.dash_total
+    r_dinit = after.rms_initial - before.rms_initial
+    d_dused = after.dash_used - before.dash_used
+    d_drem = after.dash_remaining - before.dash_remaining
+    r_dord = after.rms_day_order - before.rms_day_order
+    r_drem = after.rms_remaining - before.rms_remaining
+
+    total_ok = abs(d_dtot) <= 0.01 and abs(r_dinit) <= 0.01
+    arith_ok = (abs((after.dash_total - after.dash_used) - after.dash_remaining) <= 1.5
+                and abs((after.rms_initial - after.rms_day_order) - after.rms_remaining) <= 1.5)
+    sync_ok = abs(d_dused - r_dord) <= 1.5 and abs(d_drem - r_drem) <= 1.5
+
+    is_buy = side.upper() == "BUY"
+    if not trade_placed:
+        dir_ok = abs(d_dused) <= 0.01 and abs(d_drem) <= 0.01 and abs(r_dord) <= 0.01 and abs(r_drem) <= 0.01
+    elif is_buy:
+        dir_ok = (d_dused > 0.01 and d_drem < -0.01) and (r_dord > 0.01 and r_drem < -0.01)
+    else:
+        dir_ok = (d_dused < -0.01 and d_drem > 0.01) and (r_dord < -0.01 and r_drem > 0.01)
+
+    if not total_ok:
+        verdict = "FAIL(TOTAL_CHANGED)"
+    elif not trade_placed:
+        verdict = "NO_TRADE(ZERO_LEAK)" if dir_ok else "FAIL(UNPLACED_DELTA)"
+    elif not arith_ok:
+        verdict = "FAIL(MATH_MISMATCH)"
+    elif not dir_ok:
+        verdict = "FAIL(BUY_USED_UP_REM_DOWN)" if is_buy else "FAIL(SELL_USED_DOWN_REM_UP)"
+    elif not sync_ok:
+        verdict = "FAIL(DASH_RMS_DESYNC)"
+    else:
+        verdict = "PASS"
+
+    return BrokerLimitStepCheck(combo_name, step_label, side.upper(), exchange.upper(),
+                                qty, price, order_value, trade_placed, before, after,
+                                total_ok, arith_ok, dir_ok, sync_ok, verdict)
+
+
+def _print_broker_limit_scorecard(checks: list[BrokerLimitStepCheck], title: str) -> None:
+    print("\n" + "=" * 135)
+    print(f"  {title}")
+    print("=" * 135)
+    print(f"| {'Combo':<46} | {'Step':<4} | {'Ex':<3} | {'Side':<4} | {'Total Fixed':<11} | {'Used (Before->After)':<21} | {'Rem (Before->After)':<21} | {'Verdict':<24} |")
+    print("-" * 135)
+    passed = 0
+    for c in checks:
+        if c.verdict == "PASS":
+            passed += 1
+        cs = (c.combo_name[:43] + "...") if len(c.combo_name) > 46 else c.combo_name
+        u_str = f"{c.before.dash_used:,.0f}->{c.after.dash_used:,.0f}"
+        r_str = f"{c.before.dash_remaining:,.0f}->{c.after.dash_remaining:,.0f}"
+        print(f"| {cs:<46} | {c.step_label:<4} | {c.exchange:<3} | {c.side:<4} | {('YES' if c.total_unchanged else 'NO(FAIL)'):<11} | {u_str:<21} | {r_str:<21} | {c.verdict:<24} |")
+    print("=" * 135)
+    print(f"Summary: {passed}/{len(checks)} steps strictly PASS")
+
+
+def test_broker_limit_netting_combinations_offline() -> bool:
+    combos = build_broker_limit_netting_combinations()
+    checks: list[BrokerLimitStepCheck] = []
+    dse_tot, cse_tot = 710_000_000.0, 100_000_000.0
+    for combo in combos:
+        dse_used = cse_used = 0.0
+        for idx, leg in enumerate(combo.legs, 1):
+            is_cse = leg.exchange == "CSE"
+            tot = cse_tot if is_cse else dse_tot
+            ub = cse_used if is_cse else dse_used
+            price = 332.50 if is_cse else 284.00
+            val = leg.qty * price
+            if leg.side == "SELL" and ub < val:
+                ub = val * 2.0
+            ua = (ub + val) if leg.side == "BUY" else max(0.0, ub - val)
+            before = BrokerLimitState(leg.exchange, tot, ub, tot - ub, tot, ub, tot - ub)
+            after = BrokerLimitState(leg.exchange, tot, ua, tot - ua, tot, ua, tot - ua)
+            checks.append(evaluate_broker_limit_step(combo.name, f"L{idx}", leg.side, leg.exchange, leg.qty, price, True, before, after))
+            if is_cse:
+                cse_used = ua
+            else:
+                dse_used = ua
+    b0 = BrokerLimitState("DSE", 1000, 200, 800, 1000, 200, 800)
+    neg_ok = (
+        "TOTAL_CHANGED" in evaluate_broker_limit_step("NEG", "TOT", "BUY", "DSE", 1, 100, True, b0, BrokerLimitState("DSE", 1200, 300, 900, 1000, 300, 700)).verdict
+        and "BUY_USED_UP_REM_DOWN" in evaluate_broker_limit_step("NEG", "BUY", "BUY", "DSE", 1, 100, True, b0, BrokerLimitState("DSE", 1000, 100, 900, 1000, 100, 900)).verdict
+        and "SELL_USED_DOWN_REM_UP" in evaluate_broker_limit_step("NEG", "SELL", "SELL", "DSE", 1, 100, True, b0, BrokerLimitState("DSE", 1000, 300, 700, 1000, 300, 700)).verdict
+    )
+    _print_broker_limit_scorecard(checks, "OFFLINE BROKER LIMIT RULE MATRIX (10 NETTING COMBINATIONS)")
+    print(f"[BROKER LIMIT NEGATIVE CHECKS] TotalChanged/WrongBuy/WrongSell Caught: {'PASS' if neg_ok else 'FAIL'}")
+    return all(c.verdict == "PASS" for c in checks) and neg_ok
+
+
 def _capture_rms_broker_limits(driver: webdriver.Chrome, exchange: str) -> tuple[float, float, float]:
     import oms_dashboard
     try:
@@ -1342,58 +1515,119 @@ def _capture_rms_broker_limits(driver: webdriver.Chrome, exchange: str) -> tuple
         return (0.0, 0.0, 0.0)
 
 
-def run_broker_limit_pre_post_trade_audit(driver: webdriver.Chrome) -> None:
-    import oms_dashboard, oms_trade
-    print("\n=== 4. BROKER LIMIT PRE / POST TRADE CHECK (BEFORE & AFTER MATCH) ===")
-    ex = (config.read_line_with_timeout("Target Exchange (DSE/CSE, ENTER=DSE): ", "DSE") or "DSE").strip().upper()
-    if ex not in ("DSE", "CSE"):
-        ex = "DSE"
-    sym = (config.read_line_with_timeout("Target Symbol (ENTER=GP): ", "GP") or "GP").strip().upper()
-    cln = (config.read_line_with_timeout("Target BUY Client (ENTER=23986): ", "23986") or "23986").strip()
-
+def _capture_broker_limit_state(driver: webdriver.Chrome, exchange: str, label: str) -> BrokerLimitState:
+    import oms_dashboard
     if not oms_dashboard.navigate_to_dashboard(driver):
         driver.execute_script("var h=document.querySelector('[data-link=\"home\"]'); if(h) h.click();")
     time.sleep(1.5)
     oms_dashboard.wait_for_dashboard_ready(driver, 8)
-    dash_before = oms_dashboard.capture_snapshot(driver, "BROKER_LIMIT_BEFORE")
-    rms_before = _capture_rms_broker_limits(driver, ex)
-    bl_b = dash_before["broker_limit"]
-    d_tot_b = oms_dashboard.parse_num_safe(bl_b["cse_total"] if ex == "CSE" else bl_b["dse_total"])
-    d_used_b = oms_dashboard.parse_num_safe(bl_b["cse_used"] if ex == "CSE" else bl_b["dse_used"])
-    d_rem_b = oms_dashboard.parse_num_safe(bl_b["cse_remaining"] if ex == "CSE" else bl_b["dse_remaining"])
-    print(f"[BEFORE {ex}] Dashboard: Total={d_tot_b:,.2f} | Used={d_used_b:,.2f} | Rem={d_rem_b:,.2f}")
-    print(f"[BEFORE {ex}] RMS Limits: Initial={rms_before[0]:,.2f} | DayOrder={rms_before[1]:,.2f} | Rem={rms_before[2]:,.2f}")
+    snap = oms_dashboard.capture_snapshot(driver, label)
+    rms_vals = _capture_rms_broker_limits(driver, exchange)
+    bl = snap["broker_limit"]
+    is_cse = exchange.upper() == "CSE"
+    return BrokerLimitState(
+        exchange.upper(),
+        oms_dashboard.parse_num_safe(bl["cse_total"] if is_cse else bl["dse_total"]),
+        oms_dashboard.parse_num_safe(bl["cse_used"] if is_cse else bl["dse_used"]),
+        oms_dashboard.parse_num_safe(bl["cse_remaining"] if is_cse else bl["dse_remaining"]),
+        rms_vals[0], rms_vals[1], rms_vals[2],
+    )
 
-    rate = oms_trade.fetch_price_ltp_or_ycp(driver, sym, ex) or 100.0
-    placed = oms_trade.place_order(driver, "BUY", cln, sym, 1, rate, ex)
+
+def _execute_and_audit_broker_limit_leg(
+    driver: webdriver.Chrome, combo_name: str, step_label: str, leg: NettingTradeLeg,
+    symbol: str, netting_client: str, cp_buy_in: str, pair_trade: bool,
+) -> BrokerLimitStepCheck:
+    import oms_trade
+    ex, side = leg.exchange.upper(), leg.side.upper()
+    before = _capture_broker_limit_state(driver, ex, f"BL_BEFORE_{step_label}")
+    rate = oms_trade.fetch_price_ltp_or_ycp(driver, symbol, ex) or 100.0
+    trade_inst = symbol if "." in symbol else oms_price.to_board_symbol(symbol, "PUBLIC")
+    oms_trade.last_accepted_price = 0.0
+    placed = oms_trade.place_order(driver, side, netting_client, trade_inst, leg.qty, rate, ex)
+    if not placed:
+        rej = oms_trade.extract_rejection_order_price_info(driver, netting_client, symbol)
+        if rej.has_suggested_price() and abs(rej.suggested_price - rate) > 0.001:
+            print(f"  [SUGGESTED PRICE RETRY] {side} {ex} rejected for price -> retrying @ {rej.suggested_price:.2f}")
+            oms_trade.dismiss_rejection_alert(driver)
+            rate = rej.suggested_price
+            placed = oms_trade.place_order(driver, side, netting_client, trade_inst, leg.qty, rate, ex)
     eff_price = oms_trade.last_accepted_price if oms_trade.last_accepted_price > 0 else rate
-    time.sleep(2.0)
-
-    if not oms_dashboard.navigate_to_dashboard(driver):
-        driver.execute_script("var h=document.querySelector('[data-link=\"home\"]'); if(h) h.click();")
     time.sleep(1.5)
-    oms_dashboard.wait_for_dashboard_ready(driver, 8)
-    dash_after = oms_dashboard.capture_snapshot(driver, "BROKER_LIMIT_AFTER")
-    rms_after = _capture_rms_broker_limits(driver, ex)
-    bl_a = dash_after["broker_limit"]
-    d_tot_a = oms_dashboard.parse_num_safe(bl_a["cse_total"] if ex == "CSE" else bl_a["dse_total"])
-    d_used_a = oms_dashboard.parse_num_safe(bl_a["cse_used"] if ex == "CSE" else bl_a["dse_used"])
-    d_rem_a = oms_dashboard.parse_num_safe(bl_a["cse_remaining"] if ex == "CSE" else bl_a["dse_remaining"])
+    after = _capture_broker_limit_state(driver, ex, f"BL_AFTER_{step_label}")
+    if pair_trade and placed:
+        cp_side = "SELL" if side == "BUY" else "BUY"
+        cp_client = (
+            position.resolve_sell_client_excluding(driver, trade_inst, leg.qty, netting_client, ex)
+            if side == "BUY"
+            else account_limits.resolve_buy_client_excluding(max(account_limits.MIN_COUNTERPARTY_BUY_CASH, eff_price * leg.qty), cp_buy_in, netting_client)
+        )
+        print(f"  -> [PAIRED COUNTERPARTY {cp_side}] Client={cp_client} | {trade_inst} x {leg.qty} @ {eff_price:.2f} ({ex})")
+        oms_trade.submit_single_order_attempt(driver, cp_side, cp_client, trade_inst, leg.qty, eff_price, ex)
+        time.sleep(1.0)
+    return evaluate_broker_limit_step(combo_name, step_label, side, ex, leg.qty, eff_price, placed, before, after)
 
-    d_delta_used = d_used_a - d_used_b
-    d_delta_rem = d_rem_b - d_rem_a
-    r_delta_ord = rms_after[1] - rms_before[1]
-    r_delta_rem = rms_before[2] - rms_after[2]
-    math_ok = abs((d_tot_a - d_used_a) - d_rem_a) <= 1.5
-    delta_ok = placed and (abs(d_delta_used - eff_price) <= 1.5 or abs(r_delta_ord - eff_price) <= 1.5)
-    dash_rms_ok = abs(d_delta_used - r_delta_ord) <= 1.5
 
-    print("\n================ [BROKER LIMIT MATCH VERIFICATION] ================")
-    print(f"Trade Placed : {placed} (BUY {sym} x 1 @ {eff_price:,.2f} {ex})")
-    print(f"Dashboard    : Used {d_used_b:,.2f} -> {d_used_a:,.2f} (+{d_delta_used:,.2f}) | Rem {d_rem_b:,.2f} -> {d_rem_a:,.2f} (-{d_delta_rem:,.2f})")
-    print(f"RMS Limits   : DayOrd {rms_before[1]:,.2f} -> {rms_after[1]:,.2f} (+{r_delta_ord:,.2f}) | Rem {rms_before[2]:,.2f} -> {rms_after[2]:,.2f} (-{r_delta_rem:,.2f})")
-    print(f"Checks       : Total-Used==Rem: {'PASS' if math_ok else 'FAIL'} | Delta==OrderValue: {'PASS' if delta_ok else 'MISMATCH'} | Dashboard==RMS Delta: {'PASS' if dash_rms_ok else 'MISMATCH'}")
-    print("===================================================================")
+def run_broker_limit_netting_combinations_audit(
+    driver: webdriver.Chrome, combos: list[BrokerLimitComboSpec],
+    symbol: str, netting_client: str, cp_buy_in: str = "", rms_pwd: str = "12345", pair_trades: bool = True,
+) -> None:
+    import oms_dashboard
+    initial_state = capture_initial_qrms_state(driver)
+    checks: list[BrokerLimitStepCheck] = []
+    try:
+        for combo in combos:
+            print(f"\n>>> [COMBO #{combo.combo_id}] {combo.name} | Mode={combo.mode.name} (DSE={combo.dse_enabled}, CSE={combo.cse_enabled})")
+            rms.configure_all_application_settings(driver, combo.mode, combo.dse_enabled, combo.cse_enabled, False, rms_pwd)
+            for idx, leg in enumerate(combo.legs, 1):
+                c = _execute_and_audit_broker_limit_leg(driver, combo.name, f"L{idx}", leg, symbol, netting_client, cp_buy_in, pair_trades)
+                checks.append(c)
+                print(f"  [{c.step_label} | {c.side} {c.exchange} x{c.qty} @ {c.price:.2f}] Placed={c.trade_placed} | TotalFixed={'YES' if c.total_unchanged else 'NO'} | Used: {c.before.dash_used:,.2f}->{c.after.dash_used:,.2f} | Rem: {c.before.dash_remaining:,.2f}->{c.after.dash_remaining:,.2f} | {c.verdict}")
+    finally:
+        restore_qrms_state_safely(driver, initial_state, rms_pwd)
+        oms_dashboard.navigate_to_dashboard(driver)
+    _print_broker_limit_scorecard(checks, "LIVE BROKER LIMIT NETTING COMBINATIONS SCORECARD")
+
+
+def run_broker_limit_pre_post_trade_audit(driver: webdriver.Chrome) -> None:
+    import oms_dashboard
+    print("\n=== 4. BROKER LIMIT PRE / POST TRADE & ALL NETTING COMBINATIONS AUDIT ===")
+    print("    Rules: Total UNCHANGED | BUY: Used+, Rem- | SELL: Used-, Rem+")
+    print("  1. Quick BUY -> SELL Check (Single Exchange: DSE or CSE)")
+    print("  2. Run ALL 10 Netting Trade Combinations (NONE, INDIVIDUAL, CROSS) [Live]")
+    print("  3. Select Specific Netting Combination (1-10) [Live]")
+    print("  4. Offline Rule Verification (All 10 Combos + Negative Checks)")
+    print("  0. Back to Day Netting Menu")
+    mc = (config.read_line_with_timeout("Enter Choice (0-4, ENTER=2): ", "2") or "2").strip()
+    if mc == "0":
+        return
+    if mc == "4":
+        test_broker_limit_netting_combinations_offline()
+        return
+    sym = (config.read_line_with_timeout("Target Symbol (ENTER=GP): ", "GP") or "GP").strip().upper()
+    cln = (config.read_line_with_timeout("Target Netting Client (ENTER=23986): ", "23986") or "23986").strip()
+    if mc == "1":
+        ex = (config.read_line_with_timeout("Target Exchange (DSE/CSE, ENTER=DSE): ", "DSE") or "DSE").strip().upper()
+        ex = "CSE" if ex == "CSE" else "DSE"
+        cname = f"QUICK | {ex}: BUY -> SELL"
+        checks = [
+            _execute_and_audit_broker_limit_leg(driver, cname, "BUY", NettingTradeLeg("BUY", ex, 1), sym, cln, "", False),
+            _execute_and_audit_broker_limit_leg(driver, cname, "SELL", NettingTradeLeg("SELL", ex, 1), sym, cln, "", False),
+        ]
+        _print_broker_limit_scorecard(checks, f"BROKER LIMIT MATCH VERIFICATION ({ex} BUY -> SELL)")
+        oms_dashboard.navigate_to_dashboard(driver)
+        return
+    cp_buy = (config.read_line_with_timeout(f"Counterparty BUY Client (ENTER=auto DB != {cln}): ", "") or "").strip()
+    pwd = (config.read_line_with_timeout("RMS Password (ENTER=12345): ", "12345") or "12345").strip()
+    pair = (config.read_line_with_timeout("Pair each leg with counterparty? (1=YES [ENTER], 0=Primary Only): ", "1") or "1").strip() != "0"
+    combos = build_broker_limit_netting_combinations()
+    if mc == "3":
+        for c in combos:
+            print(f"  {c.combo_id:2d}. {c.name}")
+        pick = (config.read_line_with_timeout("Enter Combo # (1-10, ENTER=1): ", "1") or "1").strip()
+        idx = int(pick) if pick.isdigit() and 1 <= int(pick) <= len(combos) else 1
+        combos = [combos[idx - 1]]
+    run_broker_limit_netting_combinations_audit(driver, combos, sym, cln, cp_buy, pwd, pair)
 
 
 def run_day_netting_console(driver: webdriver.Chrome) -> None:
@@ -1420,13 +1654,13 @@ def run_day_netting_console(driver: webdriver.Chrome) -> None:
         elif ch == "4":
             run_broker_limit_pre_post_trade_audit(driver)
         else:
-            print(f"[INVALID] '{ch}' not recognized. Choose 0-3.")
+            print(f"[INVALID] '{ch}' not recognized. Choose 0-4.")
         if config.IS_CI:
             break
 
 if __name__ == "__main__":
     arg = sys.argv[1].strip().lower() if len(sys.argv) > 1 else "test"
     if arg in ("test", "fast"):
-        ok = test_day_netting_scenarios() and run_all_netting_tests()
+        ok = test_day_netting_scenarios() and run_all_netting_tests() and test_broker_limit_netting_combinations_offline()
         sys.exit(0 if ok else 1)
     run_all_netting_tests()

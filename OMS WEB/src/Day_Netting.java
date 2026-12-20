@@ -4946,21 +4946,283 @@ public class Day_Netting {
         runNetting9ScenarioMatrix(driver, cfg);
     }
 
+    // =========================================================================
+    // BROKER LIMIT (TOTAL UNCHANGED | BUY: USED+, REM- | SELL: USED-, REM+)
+    // & MULTIPLE-TRADE NETTING COMBINATIONS AUDIT
+    // =========================================================================
+
+    public static class BrokerLimitState {
+        public final String exchange;
+        public final double dashTotal;
+        public final double dashUsed;
+        public final double dashRemaining;
+        public final double rmsInitial;
+        public final double rmsDayOrder;
+        public final double rmsRemaining;
+
+        public BrokerLimitState(String exchange, double dashTotal, double dashUsed, double dashRemaining,
+                                double rmsInitial, double rmsDayOrder, double rmsRemaining) {
+            this.exchange = exchange;
+            this.dashTotal = dashTotal;
+            this.dashUsed = dashUsed;
+            this.dashRemaining = dashRemaining;
+            this.rmsInitial = rmsInitial;
+            this.rmsDayOrder = rmsDayOrder;
+            this.rmsRemaining = rmsRemaining;
+        }
+    }
+
+    public static class NettingTradeLeg {
+        public final String side;     // "BUY" or "SELL"
+        public final String exchange; // "DSE" or "CSE"
+        public final int qty;
+
+        public NettingTradeLeg(String side, String exchange, int qty) {
+            this.side = side;
+            this.exchange = exchange;
+            this.qty = qty;
+        }
+    }
+
+    public static class BrokerLimitComboSpec {
+        public final int id;
+        public final String name;
+        public final NettingMode mode;
+        public final boolean dseEnabled;
+        public final boolean cseEnabled;
+        public final List<NettingTradeLeg> legs;
+
+        public BrokerLimitComboSpec(int id, String name, NettingMode mode,
+                                    boolean dseEnabled, boolean cseEnabled, List<NettingTradeLeg> legs) {
+            this.id = id;
+            this.name = name;
+            this.mode = mode;
+            this.dseEnabled = dseEnabled;
+            this.cseEnabled = cseEnabled;
+            this.legs = Collections.unmodifiableList(legs);
+        }
+    }
+
+    public static class BrokerLimitStepCheck {
+        public final String comboName;
+        public final String stepLabel;
+        public final String side;
+        public final String exchange;
+        public final int qty;
+        public final double price;
+        public final double orderValue;
+        public final boolean tradePlaced;
+        public final BrokerLimitState before;
+        public final BrokerLimitState after;
+        public final boolean totalUnchanged;
+        public final boolean arithmeticOk;
+        public final boolean directionOk;
+        public final boolean dashRmsSyncOk;
+        public final String verdict;
+
+        public BrokerLimitStepCheck(String comboName, String stepLabel, String side, String exchange,
+                                    int qty, double price, double orderValue, boolean tradePlaced,
+                                    BrokerLimitState before, BrokerLimitState after,
+                                    boolean totalUnchanged, boolean arithmeticOk, boolean directionOk,
+                                    boolean dashRmsSyncOk, String verdict) {
+            this.comboName = comboName;
+            this.stepLabel = stepLabel;
+            this.side = side;
+            this.exchange = exchange;
+            this.qty = qty;
+            this.price = price;
+            this.orderValue = orderValue;
+            this.tradePlaced = tradePlaced;
+            this.before = before;
+            this.after = after;
+            this.totalUnchanged = totalUnchanged;
+            this.arithmeticOk = arithmeticOk;
+            this.directionOk = directionOk;
+            this.dashRmsSyncOk = dashRmsSyncOk;
+            this.verdict = verdict;
+        }
+    }
+
+    /**
+     * Builds all netting trade combinations across NONE, INDIVIDUAL_EXCHANGE, and CROSS_EXCHANGE modes
+     * covering single/multiple BUY & SELL legs on DSE, CSE, and cross-exchange pairs.
+     */
+    public static List<BrokerLimitComboSpec> buildBrokerLimitNettingCombinations() {
+        List<BrokerLimitComboSpec> list = new ArrayList<>();
+        list.add(new BrokerLimitComboSpec(1, "NONE | DSE: BUY -> SELL",
+                NettingMode.NONE, false, false,
+                Arrays.asList(new NettingTradeLeg("BUY", "DSE", 1), new NettingTradeLeg("SELL", "DSE", 1))));
+        list.add(new BrokerLimitComboSpec(2, "NONE | DSE: BUY -> BUY -> SELL",
+                NettingMode.NONE, false, false,
+                Arrays.asList(new NettingTradeLeg("BUY", "DSE", 2), new NettingTradeLeg("BUY", "DSE", 1), new NettingTradeLeg("SELL", "DSE", 2))));
+        list.add(new BrokerLimitComboSpec(3, "INDIVIDUAL | DSE: BUY -> SELL",
+                NettingMode.INDIVIDUAL_EXCHANGE, true, true,
+                Arrays.asList(new NettingTradeLeg("BUY", "DSE", 2), new NettingTradeLeg("SELL", "DSE", 2))));
+        list.add(new BrokerLimitComboSpec(4, "INDIVIDUAL | DSE: BUY -> SELL -> BUY -> SELL",
+                NettingMode.INDIVIDUAL_EXCHANGE, true, true,
+                Arrays.asList(new NettingTradeLeg("BUY", "DSE", 2), new NettingTradeLeg("SELL", "DSE", 1),
+                              new NettingTradeLeg("BUY", "DSE", 1), new NettingTradeLeg("SELL", "DSE", 2))));
+        list.add(new BrokerLimitComboSpec(5, "INDIVIDUAL | DSE: SELL -> BUY (Sell-First)",
+                NettingMode.INDIVIDUAL_EXCHANGE, true, true,
+                Arrays.asList(new NettingTradeLeg("SELL", "DSE", 1), new NettingTradeLeg("BUY", "DSE", 1))));
+        list.add(new BrokerLimitComboSpec(6, "INDIVIDUAL | CSE: BUY -> SELL",
+                NettingMode.INDIVIDUAL_EXCHANGE, true, true,
+                Arrays.asList(new NettingTradeLeg("BUY", "CSE", 2), new NettingTradeLeg("SELL", "CSE", 2))));
+        list.add(new BrokerLimitComboSpec(7, "INDIVIDUAL | DSE+CSE: DSE BUY -> CSE BUY -> DSE SELL -> CSE SELL",
+                NettingMode.INDIVIDUAL_EXCHANGE, true, true,
+                Arrays.asList(new NettingTradeLeg("BUY", "DSE", 2), new NettingTradeLeg("BUY", "CSE", 1),
+                              new NettingTradeLeg("SELL", "DSE", 2), new NettingTradeLeg("SELL", "CSE", 1))));
+        list.add(new BrokerLimitComboSpec(8, "CROSS | DSE BUY -> CSE SELL",
+                NettingMode.CROSS_EXCHANGE, true, true,
+                Arrays.asList(new NettingTradeLeg("BUY", "DSE", 2), new NettingTradeLeg("SELL", "CSE", 2))));
+        list.add(new BrokerLimitComboSpec(9, "CROSS | CSE BUY -> DSE SELL",
+                NettingMode.CROSS_EXCHANGE, true, true,
+                Arrays.asList(new NettingTradeLeg("BUY", "CSE", 2), new NettingTradeLeg("SELL", "DSE", 2))));
+        list.add(new BrokerLimitComboSpec(10, "CROSS | DSE BUY -> CSE BUY -> CSE SELL -> DSE SELL",
+                NettingMode.CROSS_EXCHANGE, true, true,
+                Arrays.asList(new NettingTradeLeg("BUY", "DSE", 2), new NettingTradeLeg("BUY", "CSE", 1),
+                              new NettingTradeLeg("SELL", "CSE", 1), new NettingTradeLeg("SELL", "DSE", 2))));
+        return Collections.unmodifiableList(list);
+    }
+
+    /**
+     * Evaluates Broker Limit rules for a single BUY or SELL trade leg:
+     *   - Total (Dashboard Total & RMS Initial) MUST NOT change.
+     *   - After BUY: Used rises (delta > 0) and Remaining goes down (delta < 0).
+     *   - After SELL: Used goes down (delta < 0) and Remaining rises (delta > 0).
+     *   - Total - Used == Remaining and Dashboard delta matches RMS delta.
+     */
+    public static BrokerLimitStepCheck evaluateBrokerLimitStep(
+            String comboName, String stepLabel, String side, String exchange,
+            int qty, double price, boolean tradePlaced,
+            BrokerLimitState before, BrokerLimitState after) {
+        double orderValue = qty * price;
+        double dDeltaTot = after.dashTotal - before.dashTotal;
+        double rDeltaInit = after.rmsInitial - before.rmsInitial;
+        double dDeltaUsed = after.dashUsed - before.dashUsed;
+        double dDeltaRem = after.dashRemaining - before.dashRemaining;
+        double rDeltaOrd = after.rmsDayOrder - before.rmsDayOrder;
+        double rDeltaRem = after.rmsRemaining - before.rmsRemaining;
+
+        boolean totalUnchanged = Math.abs(dDeltaTot) <= 0.01 && Math.abs(rDeltaInit) <= 0.01;
+        boolean dashMathOk = Math.abs((after.dashTotal - after.dashUsed) - after.dashRemaining) <= 1.5;
+        boolean rmsMathOk = Math.abs((after.rmsInitial - after.rmsDayOrder) - after.rmsRemaining) <= 1.5;
+        boolean arithmeticOk = dashMathOk && rmsMathOk;
+        boolean dashRmsSyncOk = Math.abs(dDeltaUsed - rDeltaOrd) <= 1.5 && Math.abs(dDeltaRem - rDeltaRem) <= 1.5;
+
+        boolean isBuy = "BUY".equalsIgnoreCase(side);
+        boolean directionOk;
+        if (!tradePlaced) {
+            directionOk = Math.abs(dDeltaUsed) <= 0.01 && Math.abs(dDeltaRem) <= 0.01
+                       && Math.abs(rDeltaOrd) <= 0.01 && Math.abs(rDeltaRem) <= 0.01;
+        } else if (isBuy) {
+            // BUY -> Used rises, Remaining goes down
+            directionOk = (dDeltaUsed > 0.01 && dDeltaRem < -0.01)
+                       && (rDeltaOrd > 0.01 && rDeltaRem < -0.01);
+        } else {
+            // SELL -> Used goes down, Remaining rises
+            directionOk = (dDeltaUsed < -0.01 && dDeltaRem > 0.01)
+                       && (rDeltaOrd < -0.01 && rDeltaRem > 0.01);
+        }
+
+        String verdict;
+        if (!totalUnchanged) {
+            verdict = "FAIL(TOTAL_CHANGED)";
+        } else if (!tradePlaced) {
+            verdict = directionOk ? "NO_TRADE(ZERO_LEAK)" : "FAIL(UNPLACED_DELTA)";
+        } else if (!arithmeticOk) {
+            verdict = "FAIL(MATH_MISMATCH)";
+        } else if (!directionOk) {
+            verdict = isBuy ? "FAIL(BUY_USED_UP_REM_DOWN)" : "FAIL(SELL_USED_DOWN_REM_UP)";
+        } else if (!dashRmsSyncOk) {
+            verdict = "FAIL(DASH_RMS_DESYNC)";
+        } else {
+            verdict = "PASS";
+        }
+        return new BrokerLimitStepCheck(comboName, stepLabel, side.toUpperCase(), exchange.toUpperCase(),
+                qty, price, orderValue, tradePlaced, before, after,
+                totalUnchanged, arithmeticOk, directionOk, dashRmsSyncOk, verdict);
+    }
+
+    /**
+     * Offline verification of Broker Limit invariants (Total fixed, BUY Used+/Rem-, SELL Used-/Rem+,
+     * Dashboard==RMS sync) across all 10 netting trade combinations, plus negative defect detection.
+     */
+    public static boolean testBrokerLimitNettingCombinationsOffline() {
+        List<BrokerLimitComboSpec> combos = buildBrokerLimitNettingCombinations();
+        List<BrokerLimitStepCheck> checks = new ArrayList<>();
+        double dseTot = 710_000_000.0, cseTot = 100_000_000.0;
+        for (BrokerLimitComboSpec combo : combos) {
+            double dseUsed = 0.0, cseUsed = 0.0;
+            int stepIdx = 0;
+            for (NettingTradeLeg leg : combo.legs) {
+                stepIdx++;
+                boolean isCse = "CSE".equalsIgnoreCase(leg.exchange);
+                double tot = isCse ? cseTot : dseTot;
+                double usedBefore = isCse ? cseUsed : dseUsed;
+                double price = isCse ? 332.50 : 284.00;
+                double val = leg.qty * price;
+                double usedAfter = "BUY".equalsIgnoreCase(leg.side) ? (usedBefore + val) : Math.max(0.0, usedBefore - val);
+                if ("SELL".equalsIgnoreCase(leg.side) && usedBefore < val) {
+                    // Sell-first scenario starts with prior used limit so release is observable
+                    usedBefore = val * 2.0;
+                    usedAfter = usedBefore - val;
+                }
+                BrokerLimitState before = new BrokerLimitState(leg.exchange, tot, usedBefore, tot - usedBefore,
+                        tot, usedBefore, tot - usedBefore);
+                BrokerLimitState after = new BrokerLimitState(leg.exchange, tot, usedAfter, tot - usedAfter,
+                        tot, usedAfter, tot - usedAfter);
+                checks.add(evaluateBrokerLimitStep(combo.name, "L" + stepIdx, leg.side, leg.exchange,
+                        leg.qty, price, true, before, after));
+                if (isCse) cseUsed = usedAfter; else dseUsed = usedAfter;
+            }
+        }
+        boolean allPass = checks.stream().allMatch(c -> "PASS".equals(c.verdict));
+
+        // Negative self-checks: ensure validator catches Total change, wrong BUY direction, wrong SELL direction
+        BrokerLimitState b0 = new BrokerLimitState("DSE", 1000, 200, 800, 1000, 200, 800);
+        BrokerLimitState badTotal = new BrokerLimitState("DSE", 1200, 300, 900, 1000, 300, 700);
+        BrokerLimitState badBuy = new BrokerLimitState("DSE", 1000, 100, 900, 1000, 100, 900);
+        BrokerLimitState badSell = new BrokerLimitState("DSE", 1000, 300, 700, 1000, 300, 700);
+        boolean negOk = evaluateBrokerLimitStep("NEG", "TOT", "BUY", "DSE", 1, 100, true, b0, badTotal).verdict.contains("TOTAL_CHANGED")
+                && evaluateBrokerLimitStep("NEG", "BUY", "BUY", "DSE", 1, 100, true, b0, badBuy).verdict.contains("BUY_USED_UP_REM_DOWN")
+                && evaluateBrokerLimitStep("NEG", "SELL", "SELL", "DSE", 1, 100, true, b0, badSell).verdict.contains("SELL_USED_DOWN_REM_UP");
+
+        printBrokerLimitScorecard(checks, "OFFLINE BROKER LIMIT RULE MATRIX (10 NETTING COMBINATIONS)");
+        System.out.printf("[BROKER LIMIT NEGATIVE CHECKS] TotalChanged/WrongBuy/WrongSell Caught: %s%n", negOk ? "PASS" : "FAIL");
+        return allPass && negOk;
+    }
+
+    private static void printBrokerLimitScorecard(List<BrokerLimitStepCheck> checks, String title) {
+        System.out.println("\n=========================================================================================================================================");
+        System.out.printf("  %s%n", title);
+        System.out.println("=========================================================================================================================================");
+        System.out.printf("| %-46s | %-4s | %-3s | %-4s | %-11s | %-21s | %-21s | %-24s |%n",
+                "Combo", "Step", "Ex", "Side", "Total Fixed", "Used (Before->After)", "Rem (Before->After)", "Verdict");
+        System.out.println("-----------------------------------------------------------------------------------------------------------------------------------------");
+        int passed = 0;
+        for (BrokerLimitStepCheck c : checks) {
+            if ("PASS".equals(c.verdict)) passed++;
+            String comboShort = c.comboName.length() > 46 ? c.comboName.substring(0, 43) + "..." : c.comboName;
+            String usedStr = String.format(Locale.US, "%.0f->%.0f", c.before.dashUsed, c.after.dashUsed);
+            String remStr = String.format(Locale.US, "%.0f->%.0f", c.before.dashRemaining, c.after.dashRemaining);
+            System.out.printf("| %-46s | %-4s | %-3s | %-4s | %-11s | %-21s | %-21s | %-24s |%n",
+                    comboShort, c.stepLabel, c.exchange, c.side,
+                    c.totalUnchanged ? "YES" : "NO(FAIL)", usedStr, remStr, c.verdict);
+        }
+        System.out.println("=========================================================================================================================================");
+        System.out.printf("Summary: %d/%d steps strictly PASS%n", passed, checks.size());
+    }
+
     private static double[] captureRmsBrokerLimits(WebDriver driver, String exchange) {
         // Returns [initialLimit, dayOrder, remaining] for Max Capital Buy DSE/CSE on RMS -> Broker -> Limits
         try {
             JavascriptExecutor js = (JavascriptExecutor) driver;
-            js.executeScript(
-                "var el=document.querySelector('[data-link=\"rms/rms_ccd\"]'); if(el) el.click();"
-            );
+            js.executeScript("var el=document.querySelector('[data-link=\"rms/rms_ccd\"]'); if(el) el.click();");
             Thread.sleep(1200);
-            js.executeScript(
-                "var b=Array.from(document.querySelectorAll('[role=tab],.nav-tabs .nav-link,.nav-pills .nav-link,a,button')).find(function(x){return (x.innerText||'').trim().toLowerCase()==='broker';}); if(b) b.click();"
-            );
+            js.executeScript("var b=Array.from(document.querySelectorAll('[role=tab],.nav-tabs .nav-link,.nav-pills .nav-link,a,button')).find(function(x){return (x.innerText||'').trim().toLowerCase()==='broker';}); if(b) b.click();");
             Thread.sleep(800);
-            js.executeScript(
-                "var l=Array.from(document.querySelectorAll('[role=tab],.nav-tabs .nav-link,.nav-pills .nav-link,a,button')).find(function(x){return (x.innerText||'').trim().toLowerCase()==='limits';}); if(l) l.click();"
-            );
+            js.executeScript("var l=Array.from(document.querySelectorAll('[role=tab],.nav-tabs .nav-link,.nav-pills .nav-link,a,button')).find(function(x){return (x.innerText||'').trim().toLowerCase()==='limits';}); if(l) l.click();");
             Thread.sleep(700);
             String rowKey = "CSE".equalsIgnoreCase(exchange) ? "max capital buy cse" : "max capital buy dse";
             @SuppressWarnings("unchecked")
@@ -4988,40 +5250,40 @@ public class Day_Netting {
         return new double[]{0.0, 0.0, 0.0};
     }
 
-    public static void runBrokerLimitPrePostTradeAudit(WebDriver driver, Scanner sc) throws InterruptedException {
-        System.out.println("\n=================================================================================");
-        System.out.println("  4. BROKER LIMIT PRE / POST TRADE AUDIT (BEFORE & AFTER TRADE MATCH CHECK)     ");
-        System.out.println("=================================================================================");
-        System.out.print("Target Exchange (DSE/CSE, ENTER=DSE): ");
-        String exchange = readLineWithIdleWatchdog(driver, sc, "DSE", 120).trim().toUpperCase();
-        if (!"CSE".equals(exchange)) exchange = "DSE";
-        System.out.print("Target Symbol (ENTER=GP): ");
-        String symbol = readLineWithIdleWatchdog(driver, sc, "GP", 120).trim().toUpperCase();
-        if (symbol.isEmpty()) symbol = "GP";
-        System.out.print("Target BUY Client (ENTER=23986): ");
-        String client = readLineWithIdleWatchdog(driver, sc, "23986", 120).trim();
-        if (client.isEmpty()) client = "23986";
-        runBrokerLimitPrePostTradeAudit(driver, exchange, symbol, client);
-    }
-
-    public static void runBrokerLimitPrePostTradeAudit(WebDriver driver, String exchange, String symbol, String client) throws InterruptedException {
-
-        // 1. BEFORE Snapshot (Dashboard + RMS Broker Limits)
+    private static BrokerLimitState captureBrokerLimitState(WebDriver driver, String exchange, String label) throws InterruptedException {
         if (!OMSweb_DashboardAudit.navigateToDashboard(driver)) {
             ((JavascriptExecutor) driver).executeScript("var h=document.querySelector('[data-link=\"home\"]'); if(h) h.click();");
         }
         Thread.sleep(1500);
         OMSweb_DashboardAudit.waitForDashboardReady(driver, 8);
-        OMSweb_DashboardAudit.DashboardSnapshot dashBefore = OMSweb_DashboardAudit.captureSnapshot(driver, "BROKER_LIMIT_BEFORE");
-        double[] rmsBefore = captureRmsBrokerLimits(driver, exchange);
-        double dUsedBefore = OMSweb_DashboardAudit.parseNumSafe("CSE".equals(exchange) ? dashBefore.brokerLimit.cseUsed : dashBefore.brokerLimit.dseUsed);
-        double dRemBefore = OMSweb_DashboardAudit.parseNumSafe("CSE".equals(exchange) ? dashBefore.brokerLimit.cseRemaining : dashBefore.brokerLimit.dseRemaining);
-        double dTotBefore = OMSweb_DashboardAudit.parseNumSafe("CSE".equals(exchange) ? dashBefore.brokerLimit.cseTotal : dashBefore.brokerLimit.dseTotal);
+        OMSweb_DashboardAudit.DashboardSnapshot snap = OMSweb_DashboardAudit.captureSnapshot(driver, label);
+        double[] rmsVals = captureRmsBrokerLimits(driver, exchange);
+        boolean isCse = "CSE".equalsIgnoreCase(exchange);
+        double dTot = OMSweb_DashboardAudit.parseNumSafe(isCse ? snap.brokerLimit.cseTotal : snap.brokerLimit.dseTotal);
+        double dUsed = OMSweb_DashboardAudit.parseNumSafe(isCse ? snap.brokerLimit.cseUsed : snap.brokerLimit.dseUsed);
+        double dRem = OMSweb_DashboardAudit.parseNumSafe(isCse ? snap.brokerLimit.cseRemaining : snap.brokerLimit.dseRemaining);
+        return new BrokerLimitState(exchange, dTot, dUsed, dRem, rmsVals[0], rmsVals[1], rmsVals[2]);
+    }
 
-        System.out.printf("[BEFORE %s] Dashboard: Total=%,.2f | Used=%,.2f | Remaining=%,.2f%n", exchange, dTotBefore, dUsedBefore, dRemBefore);
-        System.out.printf("[BEFORE %s] RMS Limits: Initial=%,.2f | DayOrder=%,.2f | Remaining=%,.2f%n", exchange, rmsBefore[0], rmsBefore[1], rmsBefore[2]);
+    private static String readVisibleRejectionAlert(WebDriver driver) {
+        try {
+            Object txt = ((JavascriptExecutor) driver).executeScript(
+                "var els=Array.from(document.querySelectorAll('.toast,.toast-message,.noty_body,.alert-danger,.alert-warning,.swal2-html-container,.jconfirm-content'));" +
+                "return els.filter(function(e){ return e.offsetParent!==null && (e.innerText||'').trim().length>0; })" +
+                "  .map(function(e){ return (e.innerText||'').replace(/\\s+/g,' ').trim(); }).slice(0,3).join(' | ');");
+            return txt != null ? txt.toString() : "";
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
 
-        // 2. Execute 1 Live BUY Trade
+    private static BrokerLimitStepCheck executeAndAuditBrokerLimitLeg(
+            WebDriver driver, String comboName, String stepLabel, NettingTradeLeg leg,
+            String symbol, String nettingClient, String counterpartyBuyIn, boolean pairTrade) throws InterruptedException {
+        String exchange = leg.exchange.toUpperCase();
+        String side = leg.side.toUpperCase();
+        BrokerLimitState before = captureBrokerLimitState(driver, exchange, "BL_BEFORE_" + stepLabel);
+
         String prevEx = OMSweb_Trade.activeExchange;
         OMSweb_Trade.activeExchange = exchange;
         WebDriverWait wait = new WebDriverWait(driver, Duration.ofSeconds(10));
@@ -5029,41 +5291,153 @@ public class Day_Netting {
         OMSweb_Trade.selectExchangeInModal(driver, exchange);
         double rate = OMSweb_Trade.fetchPriceLtpOrYcp(driver, wait, symbol, exchange);
         if (rate <= 0) rate = 100.0;
-        OMSweb_Trade.placeTradeOrderDirect(driver, wait, "BUY", client, symbol, 1, rate);
-        OMSweb_Trade.activeExchange = prevEx;
-        Thread.sleep(2500);
-        boolean placed = OMSweb_Trade.hasLatestOrderInTerminal(driver, client, symbol);
-        double effectivePrice = OMSweb_Trade.lastAcceptedPrice > 0 ? OMSweb_Trade.lastAcceptedPrice : rate;
-
-        // 3. AFTER Snapshot (Dashboard + RMS Broker Limits)
-        if (!OMSweb_DashboardAudit.navigateToDashboard(driver)) {
-            ((JavascriptExecutor) driver).executeScript("var h=document.querySelector('[data-link=\"home\"]'); if(h) h.click();");
+        String tradeInst = symbol.contains(".") ? symbol : (OMSweb_Trade.cleanSymbol(symbol) + ".PUBLIC");
+        String orderClient = nettingClient;
+        if ("SELL".equals(side)) {
+            // If primary client has no saleable qty, keep nettingClient unless counterparty resolver suggests otherwise for paired fill
+            orderClient = nettingClient;
         }
-        Thread.sleep(1500);
-        OMSweb_DashboardAudit.waitForDashboardReady(driver, 8);
-        OMSweb_DashboardAudit.DashboardSnapshot dashAfter = OMSweb_DashboardAudit.captureSnapshot(driver, "BROKER_LIMIT_AFTER");
-        double[] rmsAfter = captureRmsBrokerLimits(driver, exchange);
-        double dUsedAfter = OMSweb_DashboardAudit.parseNumSafe("CSE".equals(exchange) ? dashAfter.brokerLimit.cseUsed : dashAfter.brokerLimit.dseUsed);
-        double dRemAfter = OMSweb_DashboardAudit.parseNumSafe("CSE".equals(exchange) ? dashAfter.brokerLimit.cseRemaining : dashAfter.brokerLimit.dseRemaining);
-        double dTotAfter = OMSweb_DashboardAudit.parseNumSafe("CSE".equals(exchange) ? dashAfter.brokerLimit.cseTotal : dashAfter.brokerLimit.dseTotal);
 
-        double deltaDashUsed = dUsedAfter - dUsedBefore;
-        double deltaDashRem = dRemBefore - dRemAfter;
-        double deltaRmsDayOrd = rmsAfter[1] - rmsBefore[1];
-        double deltaRmsRem = rmsBefore[2] - rmsAfter[2];
-        boolean dashMathOk = Math.abs((dTotAfter - dUsedAfter) - dRemAfter) <= 1.5;
-        boolean deltaMatch = placed && (Math.abs(deltaDashUsed - effectivePrice) <= 1.5 || Math.abs(deltaRmsDayOrd - effectivePrice) <= 1.5);
-        boolean dashVsRmsMatch = Math.abs(deltaDashUsed - deltaRmsDayOrd) <= 1.5;
+        OMSweb_Trade.lastAcceptedPrice = 0.0;
+        OMSweb_Trade.placeTradeOrderDirect(driver, wait, side, orderClient, tradeInst, leg.qty, rate);
+        Thread.sleep(2000);
+        try {
+            OMSweb_Trade.openWidgetTab(driver, "Order Terminal");
+            Order_Terminal.refresh(driver);
+            Thread.sleep(1200);
+        } catch (Exception ignored) {}
+        boolean placed = OMSweb_Trade.hasLatestOrderInTerminal(driver, orderClient, symbol);
+        if (!placed) {
+            OMSweb_Trade.RejectionOrderPriceInfo rej = OMSweb_Trade.extractRejectionOrderPriceInfo(driver, orderClient, symbol);
+            if (rej.hasSuggestedPrice() && Math.abs(rej.suggestedPrice - rate) > 0.001) {
+                System.out.printf("  [SUGGESTED PRICE RETRY] %s %s rejected for price -> retrying @ suggested %.2f%n", side, exchange, rej.suggestedPrice);
+                OMSweb_Trade.dismissRejectionAlert(driver);
+                rate = rej.suggestedPrice;
+                OMSweb_Trade.placeTradeOrderDirect(driver, wait, side, orderClient, tradeInst, leg.qty, rate);
+                Thread.sleep(2000);
+                try { Order_Terminal.refresh(driver); Thread.sleep(1200); } catch (Exception ignored) {}
+                placed = OMSweb_Trade.hasLatestOrderInTerminal(driver, orderClient, symbol);
+            } else {
+                String visibleErr = readVisibleRejectionAlert(driver);
+                if (!visibleErr.isEmpty()) System.out.println("  [VISIBLE ALERT] " + visibleErr);
+            }
+        }
+        double effectivePrice = OMSweb_Trade.lastAcceptedPrice > 0 ? OMSweb_Trade.lastAcceptedPrice : rate;
+        BrokerLimitState after = captureBrokerLimitState(driver, exchange, "BL_AFTER_" + stepLabel);
 
-        System.out.println("\n================ [BROKER LIMIT MATCH VERIFICATION] ================");
-        System.out.printf("Trade Placed : %s (BUY %s x 1 @ %,.2f %s)%n", placed, symbol, effectivePrice, exchange);
-        System.out.printf("Dashboard    : Total=%,.2f | Used: %,.2f -> %,.2f (Delta +%,.2f) | Rem: %,.2f -> %,.2f (Delta -%,.2f)%n",
-                dTotAfter, dUsedBefore, dUsedAfter, deltaDashUsed, dRemBefore, dRemAfter, deltaDashRem);
-        System.out.printf("RMS Limits   : Initial=%,.2f | DayOrder: %,.2f -> %,.2f (Delta +%,.2f) | Rem: %,.2f -> %,.2f (Delta -%,.2f)%n",
-                rmsAfter[0], rmsBefore[1], rmsAfter[1], deltaRmsDayOrd, rmsBefore[2], rmsAfter[2], deltaRmsRem);
-        System.out.printf("Checks       : Total-Used==Rem: %s | Delta==OrderValue: %s | Dashboard==RMS Delta: %s%n",
-                dashMathOk ? "PASS" : "FAIL", deltaMatch ? "PASS" : "MISMATCH", dashVsRmsMatch ? "PASS" : "MISMATCH");
-        System.out.println("===================================================================");
+        // Execute counterparty leg after capturing the directional BUY/SELL Broker Limit check so real netting trade fills
+        if (pairTrade && placed) {
+            OMSweb_Trade.navigateToTradePage(driver, wait);
+            String cpSide = "BUY".equals(side) ? "SELL" : "BUY";
+            String cpClient = "BUY".equals(side)
+                    ? Position.resolveSellClientExcluding(driver, tradeInst, leg.qty, nettingClient, exchange)
+                    : Account_Limits.resolveBuyClientExcluding(Math.max(Account_Limits.MIN_COUNTERPARTY_BUY_CASH, effectivePrice * leg.qty), counterpartyBuyIn, nettingClient);
+            System.out.printf("  -> [PAIRED COUNTERPARTY %s] Client=%s | %s x %d @ %.2f (%s)%n",
+                    cpSide, cpClient, tradeInst, leg.qty, effectivePrice, exchange);
+            OMSweb_Trade.submitSingleOrderAttempt(driver, wait, cpSide, cpClient, tradeInst, leg.qty, effectivePrice, exchange);
+            Thread.sleep(1200);
+        }
+        OMSweb_Trade.activeExchange = prevEx;
+
+        return evaluateBrokerLimitStep(comboName, stepLabel, side, exchange, leg.qty, effectivePrice, placed, before, after);
+    }
+
+    public static void runBrokerLimitNettingCombinationsAudit(
+            WebDriver driver, List<BrokerLimitComboSpec> selectedCombos,
+            String symbol, String nettingClient, String counterpartyBuyIn, String rmsPassword, boolean pairTrades) throws InterruptedException {
+        QrmsNettingStateSnapshot initialState = captureInitialQrmsState(driver);
+        List<BrokerLimitStepCheck> allChecks = new ArrayList<>();
+        try {
+            for (BrokerLimitComboSpec combo : selectedCombos) {
+                System.out.printf("%n>>> [COMBO #%d] %s | Mode=%s (DSE=%b, CSE=%b) | Legs=%d%n",
+                        combo.id, combo.name, combo.mode.name(), combo.dseEnabled, combo.cseEnabled, combo.legs.size());
+                RMS.NettingMode rmsMode = RMS.NettingMode.fromString(combo.mode.name());
+                RMS.configureAllApplicationSettings(driver, rmsMode, combo.dseEnabled, combo.cseEnabled, false, rmsPassword);
+                int stepIdx = 0;
+                for (NettingTradeLeg leg : combo.legs) {
+                    stepIdx++;
+                    BrokerLimitStepCheck check = executeAndAuditBrokerLimitLeg(
+                            driver, combo.name, "L" + stepIdx, leg, symbol, nettingClient, counterpartyBuyIn, pairTrades);
+                    allChecks.add(check);
+                    System.out.printf("  [%s | %s %s x%d @ %.2f] Placed=%s | TotalFixed=%s | Used: %.2f->%.2f | Rem: %.2f->%.2f | %s%n",
+                            check.stepLabel, check.side, check.exchange, check.qty, check.price, check.tradePlaced,
+                            check.totalUnchanged ? "YES" : "NO",
+                            check.before.dashUsed, check.after.dashUsed,
+                            check.before.dashRemaining, check.after.dashRemaining,
+                            check.verdict);
+                }
+            }
+        } finally {
+            restoreQrmsStateSafely(driver, initialState, rmsPassword);
+            OMSweb_DashboardAudit.navigateToDashboard(driver);
+        }
+        printBrokerLimitScorecard(allChecks, "LIVE BROKER LIMIT NETTING COMBINATIONS SCORECARD");
+    }
+
+    public static void runBrokerLimitPrePostTradeAudit(WebDriver driver, Scanner sc) throws InterruptedException {
+        System.out.println("\n=================================================================================");
+        System.out.println("  4. BROKER LIMIT PRE / POST TRADE & ALL NETTING COMBINATIONS AUDIT              ");
+        System.out.println("     Rules: Total UNCHANGED | BUY: Used+, Rem- | SELL: Used-, Rem+               ");
+        System.out.println("=================================================================================");
+        System.out.println("  1. Quick BUY -> SELL Check (Single Exchange: DSE or CSE)");
+        System.out.println("  2. Run ALL 10 Netting Trade Combinations (NONE, INDIVIDUAL, CROSS) [Live]");
+        System.out.println("  3. Select Specific Netting Combination (1-10) [Live]");
+        System.out.println("  4. Offline Rule Verification (All 10 Combos + Negative Defect Checks)");
+        System.out.println("  0. Back to Day Netting Menu");
+        System.out.print("Enter Choice (0-4, ENTER=2): ");
+        String modeChoice = readLineWithIdleWatchdog(driver, sc, "2", 120).trim();
+        if ("0".equals(modeChoice)) return;
+        if ("4".equals(modeChoice)) {
+            testBrokerLimitNettingCombinationsOffline();
+            return;
+        }
+        System.out.print("Target Symbol (ENTER=GP): ");
+        String symbol = readLineWithIdleWatchdog(driver, sc, "GP", 120).trim().toUpperCase();
+        if (symbol.isEmpty()) symbol = "GP";
+        System.out.print("Target Netting Client (ENTER=23986): ");
+        String client = readLineWithIdleWatchdog(driver, sc, "23986", 120).trim();
+        if (client.isEmpty()) client = "23986";
+        if ("1".equals(modeChoice)) {
+            System.out.print("Target Exchange (DSE/CSE, ENTER=DSE): ");
+            String exchange = readLineWithIdleWatchdog(driver, sc, "DSE", 120).trim().toUpperCase();
+            if (!"CSE".equals(exchange)) exchange = "DSE";
+            runBrokerLimitPrePostTradeAudit(driver, exchange, symbol, client);
+            return;
+        }
+        System.out.printf("Counterparty BUY Client for paired SELL fill (ENTER=auto from DB != %s): ", client);
+        String cpBuy = readLineWithIdleWatchdog(driver, sc, "", 120).trim();
+        System.out.print("RMS Password (ENTER=12345): ");
+        String pwd = readLineWithIdleWatchdog(driver, sc, "12345", 120).trim();
+        if (pwd.isEmpty()) pwd = "12345";
+        System.out.print("Pair each leg with counterparty to execute netting trades? (1=YES [ENTER], 0=Primary Only): ");
+        boolean pairTrades = !"0".equals(readLineWithIdleWatchdog(driver, sc, "1", 120).trim());
+
+        List<BrokerLimitComboSpec> allCombos = buildBrokerLimitNettingCombinations();
+        if ("3".equals(modeChoice)) {
+            System.out.println("\nSelect Netting Trade Combination:");
+            for (BrokerLimitComboSpec c : allCombos) {
+                System.out.printf("  %2d. %s%n", c.id, c.name);
+            }
+            System.out.print("Enter Combo # (1-10, ENTER=1): ");
+            String pick = readLineWithIdleWatchdog(driver, sc, "1", 120).trim();
+            int idx = 1;
+            try { idx = Integer.parseInt(pick); } catch (NumberFormatException ignored) {}
+            if (idx < 1 || idx > allCombos.size()) idx = 1;
+            runBrokerLimitNettingCombinationsAudit(driver, Collections.singletonList(allCombos.get(idx - 1)),
+                    symbol, client, cpBuy, pwd, pairTrades);
+        } else {
+            runBrokerLimitNettingCombinationsAudit(driver, allCombos, symbol, client, cpBuy, pwd, pairTrades);
+        }
+    }
+
+    public static void runBrokerLimitPrePostTradeAudit(WebDriver driver, String exchange, String symbol, String client) throws InterruptedException {
+        List<BrokerLimitStepCheck> checks = new ArrayList<>();
+        String ex = "CSE".equalsIgnoreCase(exchange) ? "CSE" : "DSE";
+        String comboName = "QUICK | " + ex + ": BUY -> SELL";
+        checks.add(executeAndAuditBrokerLimitLeg(driver, comboName, "BUY", new NettingTradeLeg("BUY", ex, 1), symbol, client, "", false));
+        checks.add(executeAndAuditBrokerLimitLeg(driver, comboName, "SELL", new NettingTradeLeg("SELL", ex, 1), symbol, client, "", false));
+        printBrokerLimitScorecard(checks, "BROKER LIMIT MATCH VERIFICATION (" + ex + " BUY -> SELL)");
+        OMSweb_DashboardAudit.navigateToDashboard(driver);
     }
 
     public static void main(WebDriver driver, Scanner sc) throws InterruptedException {
@@ -5121,7 +5495,8 @@ public class Day_Netting {
             System.out.println("===============================================================================");
             boolean suiteScenPassed = testDayNettingScenarios();
             boolean suitePassed = runAllNettingTests();
-            boolean passed = suiteScenPassed && suitePassed;
+            boolean brokerLimitPassed = testBrokerLimitNettingCombinationsOffline();
+            boolean passed = suiteScenPassed && suitePassed && brokerLimitPassed;
             System.out.printf("[ECLIPSE RESULT] %s%n", passed ? "SUCCESS (ALL SCENARIOS PASSED)" : "FAILED");
             if (!passed) System.exit(1);
             return;
