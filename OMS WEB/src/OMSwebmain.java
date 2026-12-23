@@ -155,6 +155,7 @@ public class OMSwebmain {
         System.out.println("  6. Day Netting Engine (Scrip Netting, RMS Controls & UI Audit)");
         System.out.println("  7. RMS Risk Management Engine (qRMS Settings, Clients RMS, Scrip Controls & Board Restrictions)");
         System.out.println("  8. UI Testing Suite (Admin Dashboard, RMS, File Manager, Account, Trade Logs, Setting)");
+        System.out.println("  9. SN-03 Auto Test (REAL orders: 34649 IDLC, sell 150 and cancel, 20 rounds)");
         System.out.println("  0. Exit Application");
     }
 
@@ -179,7 +180,7 @@ public class OMSwebmain {
                     envAction = System.getenv("AUTOMATE_ACTION");
                 }
                 String defAction = (envAction != null && !envAction.trim().isEmpty()) ? envAction.trim() : "6";
-                System.out.printf("Enter Choice (1-8 to execute, 0=Exit, ENTER=%s): ", defAction);
+                System.out.printf("Enter Choice (1-9 to execute, 0=Exit, ENTER=%s): ", defAction);
                 engChoice = readLineWithIdleWatchdog(driver, sc, defAction, 300);
             }
             if (!"0".equals(engChoice) && !"exit".equalsIgnoreCase(engChoice) && !"quit".equalsIgnoreCase(engChoice)) {
@@ -215,12 +216,15 @@ public class OMSwebmain {
             } else if ("8".equals(engChoice) || "ui".equalsIgnoreCase(engChoice) || "uitest".equalsIgnoreCase(engChoice) || "dashboard".equalsIgnoreCase(engChoice)) {
                 System.out.println("\n[UFTFAST OMS] Executing Action 8: UI Testing Suite...");
                 UI_testing.main(driver, sc);
+            } else if ("9".equals(engChoice) || "sn03".equalsIgnoreCase(engChoice)) {
+                System.out.println("\n[UFTFAST OMS] Executing Action 9: SN-03 Auto Test...");
+                Scrip_Netting_SN03.main(driver, sc);
             } else if ("CSE".equalsIgnoreCase(engChoice)) {
                 System.out.println("\n[UFTFAST OMS] Executing Normal Trade for CSE...");
                 OMSweb_Trade.activeExchange = "CSE";
                 OMSweb_Trade.runNormalTradeCSE(driver, sc);
             } else {
-                System.out.printf("\n[INVALID SELECTION] '%s' is not recognized. Only your chosen action (1-8, or 0) will execute.%n", engChoice);
+                System.out.printf("\n[INVALID SELECTION] '%s' is not recognized. Only your chosen action (1-9, or 0) will execute.%n", engChoice);
                 continue;
             }
             // Immediately close all modals/popups after execution to keep browser clean
@@ -331,7 +335,7 @@ public class OMSwebmain {
                         try { OMSweb_Trade.restoreAllPreviousSettings(driver); } catch (Exception ignored) {}
                         idleStart = System.currentTimeMillis();
                         System.out.println("\n[IDLE WATCHDOG] Page reloaded & UI state restored. You are at the Main Menu.");
-                        System.out.print("Enter Choice (1-8 to execute, 0=Exit): ");
+                        System.out.print("Enter Choice (1-9 to execute, 0=Exit): ");
                     }
                 }
             } catch (Exception ignored) {}
@@ -348,7 +352,7 @@ public class OMSwebmain {
                 }
                 idleStart = System.currentTimeMillis();
                 System.out.println("\n[IDLE WATCHDOG] Page reloaded & UI state restored. You are at the Main Menu.");
-                System.out.print("Enter Choice (1-8 to execute, 0=Exit): ");
+                System.out.print("Enter Choice (1-9 to execute, 0=Exit): ");
             }
             try { Thread.sleep(200); } catch (Exception ignored) {}
         }
