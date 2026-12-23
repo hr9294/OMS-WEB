@@ -1641,8 +1641,9 @@ def run_day_netting_console(driver: webdriver.Chrome) -> None:
         print("  2. All Configure Settings (RMS & Netting Settings)")
         print("  3. Day Netting Suite (None, Individual, Cross), All Widgets Report & Comparison & Compliance Matrix")
         print("  4. Broker Limit Pre/Post Trade Check (Verify Before & After Trade Match)")
+        print("  5. Scrip Netting QA (SN-01..SN-11, Extra Areas & Corner Cases)")
         print("  0. Return to Main Menu")
-        ch = "1" if config.IS_CI else config.read_line_with_timeout("Enter Choice (0-4, ENTER=1): ", "1")
+        ch = "1" if config.IS_CI else config.read_line_with_timeout("Enter Choice (0-5, ENTER=1): ", "1")
         if ch == "0":
             break
         elif ch == "1":
@@ -1653,8 +1654,11 @@ def run_day_netting_console(driver: webdriver.Chrome) -> None:
             _run_day_netting_suite_menu(driver)
         elif ch == "4":
             run_broker_limit_pre_post_trade_audit(driver)
+        elif ch == "5":
+            import scrip_netting_qa
+            scrip_netting_qa.run_console(driver)
         else:
-            print(f"[INVALID] '{ch}' not recognized. Choose 0-4.")
+            print(f"[INVALID] '{ch}' not recognized. Choose 0-5.")
         if config.IS_CI:
             break
 

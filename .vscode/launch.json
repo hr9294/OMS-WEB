@@ -30,6 +30,26 @@
             "justMyCode": true
         },
         {
+            "name": "OMS Web Python: Scrip Netting QA (Offline Self-Test)",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/OMS_WEB_Python/scrip_netting_qa.py",
+            "cwd": "${workspaceFolder}/OMS_WEB_Python",
+            "args": ["-v"],
+            "console": "integratedTerminal",
+            "justMyCode": true
+        },
+        {
+            "name": "OMS Web Python: Scrip Netting QA (Live)",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/OMS_WEB_Python/main.py",
+            "cwd": "${workspaceFolder}/OMS_WEB_Python",
+            "args": ["--mode", "scrip-netting"],
+            "console": "integratedTerminal",
+            "justMyCode": true
+        },
+        {
             "name": "OMS Web Python: RMS Unit Tests (8/8)",
             "type": "debugpy",
             "request": "launch",

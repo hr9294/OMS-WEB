@@ -5453,13 +5453,14 @@ public class Day_Netting {
             System.out.println("  2. All Configure Settings (RMS & Netting Settings)");
             System.out.println("  3. Day Netting Suite (None, Individual, Cross), All Widgets Report & Comparison & Compliance Matrix");
             System.out.println("  4. Broker Limit Pre/Post Trade Check (Verify Before & After Trade Match)");
+            System.out.println("  5. Scrip Netting QA (SN-01..SN-11, Extra Areas & Corner Cases)");
             System.out.println("  0. Return to Main Menu");
             String choice = "";
             if (isCi) {
                 choice = "1";
                 System.out.println("\n[DOCKER AUTOMATE MODE] Automatically selected Day Netting option: 1");
             } else {
-                System.out.print("Enter Choice (0-4, ENTER=1): ");
+                System.out.print("Enter Choice (0-5, ENTER=1): ");
                 choice = readLineWithIdleWatchdog(driver, sc, "1", 300);
             }
             if ("0".equals(choice) || "exit".equalsIgnoreCase(choice)) {
@@ -5474,8 +5475,10 @@ public class Day_Netting {
                 runDayNettingSuiteMenu(driver, sc);
             } else if ("4".equals(choice) || "brokerlimit".equalsIgnoreCase(choice)) {
                 runBrokerLimitPrePostTradeAudit(driver, sc);
+            } else if ("5".equals(choice)) {
+                Scrip_Netting_QA.main(driver, sc);
             } else {
-                System.out.printf("[INVALID SELECTION] '%s' is not recognized. Please choose 0-4.%n", choice);
+                System.out.printf("[INVALID SELECTION] '%s' is not recognized. Please choose 0-5.%n", choice);
                 continue;
             }
             if (isCi) {

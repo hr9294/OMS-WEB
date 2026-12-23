@@ -16,6 +16,8 @@ venv/
 # Local environment / logs
 .env
 *.log
+scrip_netting_state.*
+scrip_netting_results_*.csv
 
 # Tool caches
 .pytest_cache/

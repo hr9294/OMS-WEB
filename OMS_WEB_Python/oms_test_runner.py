@@ -14,6 +14,7 @@ import oms_trade
 import order_terminal
 import position
 import rms
+import scrip_netting_qa
 
 
 def _test_sell_client_resolution_excludes_buy() -> bool:
@@ -100,6 +101,7 @@ def run_unified_tests(mode: str = "all") -> bool:
         suites.append(("Day Netting Multi-Exchange (1-4)", day_netting.test_day_netting_scenarios, "4/4 scenarios (25+ checks) passed", "Day netting mismatch"))
     if run_netting:
         suites.append(("Day Netting 9-Scenario Compliance", lambda: day_netting.run_all_netting_tests(None), "All 9 offline blocks + matrix passed", "9-Scenario suite failed"))
+        suites.append(("Scrip Netting QA Scripts (SN/EX/CC)", scrip_netting_qa.test_scrip_netting_qa_offline, "33 scenarios & 20 injected bugs verified", "Scrip netting QA self-test failed"))
     results: List[Tuple[str, bool, str]] = []
     for name, fn, ok_msg, fail_msg in suites:
         try:

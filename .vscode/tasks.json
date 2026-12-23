@@ -24,6 +24,13 @@
             "problemMatcher": []
         },
         {
+            "label": "python: run scrip-netting offline test",
+            "type": "shell",
+            "command": "python scrip_netting_qa.py",
+            "options": { "cwd": "${workspaceFolder}/OMS_WEB_Python" },
+            "problemMatcher": []
+        },
+        {
             "label": "python: run rms tests",
             "type": "shell",
             "command": "python rms.py",

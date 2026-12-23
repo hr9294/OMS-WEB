@@ -27,6 +27,7 @@ import widget_color
 import oms_dashboard
 import rms
 import day_netting
+import scrip_netting_qa
 import ui_testing
 import oms_test_runner
 
@@ -50,6 +51,8 @@ def _dispatch_mode(driver, mode: str) -> None:
         oms_export_data.run_export_console(driver)
     elif mode == "day-netting":
         day_netting.run_day_netting_console(driver)
+    elif mode == "scrip-netting":
+        scrip_netting_qa.run_console(driver)
     elif mode == "account-limits":
         account_limits.get_active_buy_clients_with_cash(driver, 100000.0, 5)
     elif mode == "position":
@@ -114,7 +117,7 @@ def main() -> None:
     parser.add_argument(
         "--mode",
         choices=[
-            "trade", "multi-order", "load-test", "upload", "export", "day-netting",
+            "trade", "multi-order", "load-test", "upload", "export", "day-netting", "scrip-netting",
             "account-limits", "position", "portfolio", "depth", "terminal",
             "db-ltp", "dashboard", "rms", "ui-test", "test-runner",
         ],

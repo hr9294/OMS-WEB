@@ -96,7 +96,8 @@ def fetch_positions_from_api(driver: webdriver.Chrome, symbol: str, exchange: st
             if not code:
                 continue
             tot = parse_float(r.get("total_qty") or r.get("qty"))
-            sal = parse_float(r.get("saleable_qty") or r.get("qty"))
+            # 0 is a real saleable quantity: fall back to qty only when the field is absent
+            sal = parse_float(r.get("saleable_qty") if r.get("saleable_qty") is not None else r.get("qty"))
             out.append(ClientPosition(
                 client_code=code, symbol=clean_sym, exchange=ex,
                 total_qty=tot, saleable_qty=sal,

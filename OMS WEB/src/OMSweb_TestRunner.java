@@ -76,6 +76,10 @@ public class OMSweb_TestRunner {
                     "All 9 offline blocks (Exclusivity, Symbol/Client matrix, Retroactive, Upload x Netting) passed",
                     "Full Day Netting 9-scenario compliance check failed",
                     Day_Netting::runAllNettingTests);
+            executeSuite(results, "Scrip Netting QA Scripts (SN/EX/CC)",
+                    "33 scenarios & 20 injected bugs verified",
+                    "Scrip netting QA self-test failed",
+                    Scrip_Netting_QA::testScripNettingQaOffline);
         }
         long durationMs = System.currentTimeMillis() - startTime;
         printUnifiedScorecard(results, durationMs);

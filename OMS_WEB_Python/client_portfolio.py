@@ -77,7 +77,8 @@ def _extract_portfolio_row_from_json(raw_json: str, clean_sym: str) -> Dict[str,
                 return {
                     "symbol": clean_sym,
                     "total_qty": str(it.get("total_qty") or it.get("totalqty") or "0"),
-                    "saleable_qty": str(it.get("saleable_qty") or it.get("qty") or "0"),
+                    # 0 is a real saleable quantity: fall back to qty only when the field is absent
+                    "saleable_qty": str((it.get("saleable_qty") if it.get("saleable_qty") is not None else it.get("qty")) or "0"),
                     "avg_cost": str(it.get("avg_cost") or it.get("avgcost") or "0.00"),
                     "total_cost": str(it.get("total_cost") or it.get("totalcost") or "0.00"),
                     "ltp": str(it.get("ltp") or "0.00"),
