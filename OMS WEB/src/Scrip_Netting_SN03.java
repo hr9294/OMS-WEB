@@ -1,6 +1,7 @@
 import java.io.IOException;
 import java.io.PrintWriter;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -53,6 +54,8 @@ public class Scrip_Netting_SN03 {
         double lastPrice();
         void place(String side, String client, int qty, double rate);
         void cancelById(String client, String id);
+        /** True when an earlier run of this test saved this order id as its own. */
+        boolean fromEarlierRun(String id);
         void pause(long ms);
     }
 
@@ -169,9 +172,7 @@ public class Scrip_Netting_SN03 {
         String reason = "";
         try {
             for (String c : List.of(CLIENT, SELLER)) before.addAll(site.orders(c).keySet());
-            if (site.orders(CLIENT).values().stream().anyMatch(Scrip_Netting_QA.Order::isOpen)) {
-                throw new Stop("Client " + CLIENT + " already has open " + SYMBOL + " orders. Cancel them first");
-            }
+            clearOpenOrders();
             double[] base = site.saleable(CLIENT);
             System.out.println("  Start: client " + CLIENT + " " + SYMBOL + " saleable DSE / CSE = " + show(base));
             if (BUY_FIRST) {
@@ -207,6 +208,21 @@ public class Scrip_Netting_SN03 {
         return ok && open.isEmpty();
     }
 
+    /** Cancels what an earlier run of this test left open. Any other open order stops the run. */
+    void clearOpenOrders() {
+        boolean cancelled = false;
+        for (Scrip_Netting_QA.Order o : site.orders(CLIENT).values()) {
+            if (!o.isOpen()) continue;
+            String what = o.side + " " + Scrip_Netting_QA.fmt(o.qty) + " " + SYMBOL + " order " + o.id;
+            if (!site.fromEarlierRun(o.id)) throw new Stop("Client " + CLIENT + " has an open " + what + " that this test did not place. Cancel it first");
+            site.cancelById(CLIENT, o.id);
+            String status = waitFor(CLIENT, o.id, "Cancelled").status;
+            record("Leftover from an earlier run", o.id, "Cancelled", status, "cancelled".equalsIgnoreCase(status));
+            cancelled = true;
+        }
+        if (cancelled) site.pause(3000); // let the shares come back before the starting balance is read
+    }
+
     void round(int n, double[] base) {
         Scrip_Netting_QA.Order o = place("Round " + n, "SELL", CLIENT, SELL_QTY, sellRate);
         if (!"accepted".equalsIgnoreCase(o.status)) throw new Stop("Round " + n + ": the sell is " + o.status + " " + o.remarks);
@@ -232,8 +248,7 @@ public class Scrip_Netting_SN03 {
                     } catch (RuntimeException e) {
                         System.out.println("  Cancel of " + o.id + " failed: " + e.getMessage());
                     }
-                    Scrip_Netting_QA.Order now = site.orders(p[0]).get(o.id);
-                    if (now == null || now.isOpen()) left.add(p[0] + " " + p[1] + " " + o.id);
+                    if (waitFor(p[0], o.id, "Cancelled").isOpen()) left.add(p[0] + " " + p[1] + " " + o.id);
                 }
             } catch (RuntimeException e) {
                 left.add(p[0] + " " + p[1] + " " + p[2] + " (could not be read: " + e.getMessage() + ")");
@@ -315,8 +330,21 @@ public class Scrip_Netting_SN03 {
         }
 
         @Override public void cancelById(String client, String id) {
-            Scrip_Netting_QA.Outcome o = gw.cancel(client, id);
+            // The request behind the YES button. The box itself cannot be used in a fast run: when YES is clicked before
+            // its opening animation ends, the page never opens another cancel box until it is reloaded.
+            long mark = (long) Scrip_Netting_QA.num(gw.main.js("return __SNQ.log.length;"));
+            gw.main.js("processCancelOrder([arguments[0]]);", id);
+            Scrip_Netting_QA.Outcome o = gw.main.answer("orders/cancel_order", mark);
             if (!o.ok) throw new Stop("Cancel of order " + id + " was refused: " + o.reason);
+        }
+
+        @Override public boolean fromEarlierRun(String id) {
+            try (DirectoryStream<Path> files = Files.newDirectoryStream(Paths.get(""), "scrip_netting_sn03_*.csv")) {
+                for (Path f : files) if (Files.readString(f).contains(id)) return true;
+            } catch (IOException e) {
+                System.out.println("  Earlier results could not be read: " + e.getMessage());
+            }
+            return false;
         }
 
         @Override public void pause(long ms) { Scrip_Netting_QA.sleep(ms); }
@@ -332,7 +360,7 @@ public class Scrip_Netting_SN03 {
         OMSweb_Trade.navigateToTradePage(driver, new WebDriverWait(driver, Duration.ofSeconds(10)), false);
         OMSweb_Trade.activeExchange = "DSE";
         Object ready = ((JavascriptExecutor) driver).executeScript(
-                "return typeof cancel_order === 'function' && !!window.jQuery && !!document.querySelector(\"div[title='Place SELL Order']\");");
+                "return typeof processCancelOrder === 'function' && !!window.jQuery && !!document.querySelector(\"div[title='Place SELL Order']\");");
         if (!Boolean.TRUE.equals(ready)) {
             System.out.println("[SN-03] NOT RUN: the trade page did not open. No orders were placed.");
             return;
