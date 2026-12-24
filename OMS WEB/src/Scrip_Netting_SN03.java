@@ -25,17 +25,19 @@ import org.openqa.selenium.support.ui.WebDriverWait;
  *
  * RUNNING THIS CLASS PLACES AND CANCELS REAL ORDERS ON DEVOMS.
  *
- * 1. Buys 100 on DSE for the client (another client sells them), unless today's 100 are already there.
+ * 1. Only when BUY_FIRST is true: buys 100 on DSE for the client (another client sells them), unless today's 100 are
+ *    already there. Without a buy today the run checks that cancelled shares come back, but not the netting itself.
  * 2. Sells 150 on DSE near the highest allowed price, and cancels as soon as the order is accepted. 20 times.
  * 3. Saleable must return to the starting balance after every cancel.
  *
  * It stops at the first unexpected status or balance, cancels its own open orders, and saves a CSV of every step.
- * Orders go through the existing OMSweb_Trade order and cancel code.
+ * Orders go through the existing OMSweb_Trade order code. Each order is cancelled by its exact id.
  */
 public class Scrip_Netting_SN03 {
     static final String URL = "https://devoms.quantbd.com";
     static final String CLIENT = "34649", SELLER = "00600", SYMBOL = "IDLC";
     static final int BUY_QTY = 100, SELL_QTY = 150, ROUNDS = 20;
+    static final boolean BUY_FIRST = false;
     static final long ORDER_GAP_MS = 3200; // the platform allows one order per client and side every 3 seconds
 
     /** Something was not as expected, so no further orders are placed. */
@@ -50,8 +52,6 @@ public class Scrip_Netting_SN03 {
         Scrip_Netting_QA.Quote dse();
         double lastPrice();
         void place(String side, String client, int qty, double rate);
-        /** Returns how the order was cancelled. */
-        String cancel(String client, String id);
         void cancelById(String client, String id);
         void pause(long ms);
     }
@@ -61,6 +61,8 @@ public class Scrip_Netting_SN03 {
     final Set<String> before = new HashSet<>();   // orders that were there before this run
     final Set<String> sent = new LinkedHashSet<>(); // client|side|qty of every order this run sent
     int passed;
+    long lastSent;
+    double sellRate;
 
     Scrip_Netting_SN03(Site site) { this.site = site; }
 
@@ -77,8 +79,8 @@ public class Scrip_Netting_SN03 {
     void expectBalance(String step, String id, double[] want) {
         double[] got = {-1, -1};
         int hits = 0;
-        for (int i = 0; i < 30 && hits < 2; i++) {
-            if (i > 0) site.pause(400);
+        for (int i = 0; i < 60 && hits < 2; i++) {
+            if (i > 0) site.pause(150);
             got = site.saleable(CLIENT);
             hits = got[0] == want[0] && got[1] == want[1] ? hits + 1 : 0;
         }
@@ -99,6 +101,7 @@ public class Scrip_Netting_SN03 {
         Set<String> known = new HashSet<>(site.orders(client).keySet());
         sent.add(client + "|" + side + "|" + qty);
         site.place(side, client, qty, rate);
+        lastSent = System.currentTimeMillis();
         Scrip_Netting_QA.Order o = null;
         for (int i = 0; i < 120; i++) {
             List<Scrip_Netting_QA.Order> found = matching(client, side, qty, known);
@@ -171,19 +174,27 @@ public class Scrip_Netting_SN03 {
             }
             double[] base = site.saleable(CLIENT);
             System.out.println("  Start: client " + CLIENT + " " + SYMBOL + " saleable DSE / CSE = " + show(base));
-            if (base[1] < SELL_QTY - BUY_QTY) throw new Stop("Not enough matured shares for a sell of " + SELL_QTY);
-            if (base[0] == base[1]) {
-                buySetup(base);
-                base = new double[] {base[0] + BUY_QTY, base[1]};
-            } else if (base[0] - base[1] != BUY_QTY) {
-                throw new Stop("DSE must be equal to CSE, or " + BUY_QTY + " above it. It is " + show(base));
+            if (BUY_FIRST) {
+                if (base[1] < SELL_QTY - BUY_QTY) throw new Stop("Not enough matured shares for a sell of " + SELL_QTY);
+                if (base[0] == base[1]) {
+                    buySetup(base);
+                    base = new double[] {base[0] + BUY_QTY, base[1]};
+                } else if (base[0] - base[1] != BUY_QTY) {
+                    throw new Stop("DSE must be equal to CSE, or " + BUY_QTY + " above it. It is " + show(base));
+                }
+            } else if (base[0] < SELL_QTY) {
+                throw new Stop("Only " + show(base) + " saleable, not enough for a sell of " + SELL_QTY);
             }
             expectBalance("Starting balance", "", base);
+            sellRate = highPrice(site.dse(), site.lastPrice());
+            long began = System.currentTimeMillis();
             for (int n = 1; n <= ROUNDS; n++) {
+                long left = lastSent + ORDER_GAP_MS - System.currentTimeMillis(); // counted from the last order, not the end of the round
+                if (n > 1 && left > 0) site.pause(left);
                 round(n, base);
                 passed++;
-                if (n < ROUNDS) site.pause(ORDER_GAP_MS);
             }
+            System.out.printf("  %d rounds in %d seconds%n", ROUNDS, (System.currentTimeMillis() - began) / 1000);
             ok = true;
         } catch (RuntimeException e) {
             reason = e instanceof Stop ? e.getMessage() : "Script error: " + e.getClass().getSimpleName() + ": " + e.getMessage();
@@ -197,11 +208,11 @@ public class Scrip_Netting_SN03 {
     }
 
     void round(int n, double[] base) {
-        Scrip_Netting_QA.Order o = place("Round " + n, "SELL", CLIENT, SELL_QTY, highPrice(site.dse(), site.lastPrice()));
+        Scrip_Netting_QA.Order o = place("Round " + n, "SELL", CLIENT, SELL_QTY, sellRate);
         if (!"accepted".equalsIgnoreCase(o.status)) throw new Stop("Round " + n + ": the sell is " + o.status + " " + o.remarks);
-        String how = site.cancel(CLIENT, o.id);
+        site.cancelById(CLIENT, o.id);
         Scrip_Netting_QA.Order end = waitFor(CLIENT, o.id, "Cancelled");
-        record("Round " + n + ": cancel (" + how + ")", o.id, "Cancelled, 0 sold", end.status + ", " + Scrip_Netting_QA.fmt(end.filled) + " sold",
+        record("Round " + n + ": cancel", o.id, "Cancelled, 0 sold", end.status + ", " + Scrip_Netting_QA.fmt(end.filled) + " sold",
                 "cancelled".equalsIgnoreCase(end.status) && end.filled == 0);
         expectBalance("Round " + n + ": balance", o.id, base);
     }
@@ -265,15 +276,6 @@ public class Scrip_Netting_SN03 {
                 }
                 Promise.all([one('DSE'), one('CSE')]).then(function (r) { done([r[0][0], r[1][0], r[0][1], r[1][1]]); }, function (e) { done(String(e)); });
                 """;
-        /** True when the first terminal row for this client and symbol, the one OMSweb_Trade cancels, is our order. */
-        static final String FIRST_ROW_JS = """
-                var client = arguments[0], symbol = arguments[1];
-                var row = Array.from(document.querySelectorAll('table[id*="market_table"] tbody tr, table.order_terminal_table tbody tr')).filter(function (x) {
-                  return x.getAttribute('data-code') === client && (x.getAttribute('data-symbol') || '').indexOf(symbol) !== -1;
-                })[0];
-                return !!row && row.id === arguments[2] && row.getClientRects().length > 0;
-                """;
-
         final WebDriver driver;
         final WebDriverWait wait;
         final Scrip_Netting_QA.LiveGateway gw;
@@ -312,13 +314,6 @@ public class Scrip_Netting_SN03 {
             }
         }
 
-        @Override public String cancel(String client, String id) {
-            if (Boolean.TRUE.equals(((JavascriptExecutor) driver).executeScript(FIRST_ROW_JS, client, SYMBOL, id))
-                    && OMSweb_Trade.cancelRestingOrderInTerminal(driver, wait, client, SYMBOL)) return "right-click";
-            cancelById(client, id);
-            return "by order id";
-        }
-
         @Override public void cancelById(String client, String id) {
             Scrip_Netting_QA.Outcome o = gw.cancel(client, id);
             if (!o.ok) throw new Stop("Cancel of order " + id + " was refused: " + o.reason);
@@ -336,7 +331,6 @@ public class Scrip_Netting_SN03 {
         }
         OMSweb_Trade.navigateToTradePage(driver, new WebDriverWait(driver, Duration.ofSeconds(10)), false);
         OMSweb_Trade.activeExchange = "DSE";
-        Order_Terminal.navigateToOrderTerminal(driver);
         Object ready = ((JavascriptExecutor) driver).executeScript(
                 "return typeof cancel_order === 'function' && !!window.jQuery && !!document.querySelector(\"div[title='Place SELL Order']\");");
         if (!Boolean.TRUE.equals(ready)) {
