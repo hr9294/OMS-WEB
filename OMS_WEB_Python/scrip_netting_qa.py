@@ -13,15 +13,16 @@ Results: PASS / FAIL / BLOCKED (precondition missing, nothing proven) / REVIEW (
 PENDING (first half done, run again after the market opens).
 
 Live settings (environment variables or prompts):
-  SN_SYMBOL, SN_CLIENT                    main client, holding exactly 100 matured shares
-  SN_FRESH_CLIENTS                        comma list, each at 100 / 100 with no buy today (one is used up per scenario)
-  SN_FOREIGN_CLIENT                       a type F client at 100 / 100
+  SN_SYMBOL, SN_CLIENT                    main client, holding at least 100 matured shares
+  SN_FRESH_CLIENTS                        comma list, each with at least 100 and no trades today (one is used up per scenario)
+  SN_FOREIGN_CLIENT                       a type F client with at least 100
   SN_COUNTER_BUYER, SN_COUNTER_SELLER     clients that take the other side when a fill is needed
   OMS_USERNAME_2, OMS_PASSWORD_2          second browser login; without it the second browser shares the first session
   SN_MARKET_OPEN, SN_MARKET_CLOSE         Dhaka time, default 10:00 and 14:20
 """
 import csv
 import json
+import math
 import os
 import random
 import re
@@ -36,7 +37,7 @@ import config
 Pair = Tuple[float, float]
 PASS, FAIL, BLOCKED, REVIEW, PENDING = "PASS", "FAIL", "BLOCKED", "REVIEW", "PENDING"
 HIGH, HIGH_ALT, TOUCH, LOW = "HIGH", "HIGH_ALT", "TOUCH", "LOW"
-MATURE = 100
+MATURE, BIG = 100, 472  # the document's starting shares, and a bigger holding for the self-test
 REPEATS = 20
 ORDER_GAP_SEC = 3.2  # the order window allows one order per client and side every 3 seconds
 TICK = 0.1
@@ -100,6 +101,7 @@ class SimGateway:
     def __init__(self, bugs: Tuple[str, ...] = ()):
         self.bugs, self.book, self.drift, self.flags = set(bugs), {}, {}, {}
         self.mode, self.allowed, self.parking, self.is_open, self.seq = "INDIVIDUAL", None, False, True, 0
+        self.mature = MATURE
         self.dse_bid_qty, self.best_ask_qty, self.rejected_modify = 30, 20, set()
 
     def _orders(self, client: str) -> Dict[str, Order]:
@@ -115,7 +117,7 @@ class SimGateway:
         bought = tuple(sum(o.filled for o in os_ if o.side == "BUY" and o.exchange == ex) for ex in ("DSE", "CSE"))
         sold = tuple(sum(o.held for o in os_ if o.side == "SELL" and o.exchange == ex) for ex in ("DSE", "CSE"))
         d = self.drift.get(client, 0)
-        a, b = expected_saleable(MATURE, bought, sold, self._nets(client))
+        a, b = expected_saleable(self.mature, bought, sold, self._nets(client))
         return a + d, b + d
 
     def orders(self, client: str) -> Dict[str, Order]:
@@ -357,7 +359,7 @@ BRIDGE_JS = r"""
   Q.saleable = function (client, symbol, done) {
     function portfolio(ex) {
       return $.ajax({ url: 'shared/getsaleable/', data: { clientcode: client, exchange: ex }, dataType: 'json' }).then(function (r) {
-        var rows = Array.isArray(r) ? r : ((r && r.data) || []), v = null;
+        var rows = [].concat.apply([], Array.isArray(r) ? r : ((r && r.data) || [])), v = null; // the platform nests the rows one level
         rows.forEach(function (x) { if (x && clean(x.symbol) === clean(symbol)) v = num('saleable_qty' in x ? x.saleable_qty : x.qty); });
         return v;
       });
@@ -371,9 +373,15 @@ BRIDGE_JS = r"""
     var p = symbol.split('.');
     $.getJSON('shared/getsymboldata/', { mkt_group: p[1], mkt_symbol: p[0] }, function (d) {
       function side(x) { return { bid: num(d[x + 'bid_price']) || 0, bidQty: num(d[x + 'bid_qty']) || 0, ask: num(d[x + 'ask_price']) || 0, askQty: num(d[x + 'ask_qty']) || 0,
-        up: num(d[x + 'circuit_up']) || 0, down: num(d[x + 'circuit_down']) || 0, close: num(d[x + 'close']) || 0 }; }
+        up: num(d[x + 'circuit_up']) || 0, down: num(d[x + 'circuit_down']) || 0, close: num(d[x + 'close']) || 0, last: num(d[x + 'ltp']) || 0 }; }
       done({ DSE: side(''), CSE: side('cse_') });
     }).fail(Q.fail(done));
+  };
+  Q.bulk = function (csv, done) {
+    var form = new FormData();
+    form.append('bulk_order_csv_upload', new File([csv], 'bulk_order.csv', { type: 'text/csv' }));
+    $.ajax({ url: '/broker_it/bulk_orders_upload/', type: 'POST', data: form, processData: false, contentType: false })
+      .done(function () { done(true); }).fail(function (x) { done({ error: 'HTTP ' + x.status + ' ' + String(x.responseText || '').slice(0, 300) }); });
   };
   Q.cash = function (client, done) { $.getJSON('shared/getclientdata/', { cln_code: client }, function (d) { done(num(d.b_limit)); }).fail(Q.fail(done)); };
 })();
@@ -534,20 +542,24 @@ class LiveGateway:
     # --- prices ---
     def rate(self, side: str, ex: str, price: str) -> float:
         q = self.quotes()["DSE" if ex == "Priority" else ex]
+        # Besides the circuit limits, prices more than about 10% from the last trade are rejected
+        top = min(q["up"], math.floor(q["last"] * 11 + 1e-6) / 10 - TICK) if q["last"] else q["up"]
+        bottom = max(q["down"], math.ceil(q["last"] * 9 - 1e-6) / 10 + TICK) if q["last"] else q["down"]
+        idle = q["last"] or q["close"]
         if price in (HIGH, HIGH_ALT):
-            r = q["up"] - (TICK if price == HIGH_ALT else 0)
+            r = top - (TICK if price == HIGH_ALT else 0)
             if not q["up"] or r <= q["bid"]:
-                raise Blocked(f"{ex}: no price above the market is available (limit {q['up']}, bid {q['bid']})")
+                raise Blocked(f"{ex}: no price above the market is available (limit {top:.1f}, bid {q['bid']})")
             return round(r, 1)
         if price == LOW:
-            if not q["down"] or (q["ask"] and q["down"] >= q["ask"]):
+            if not q["down"] or (q["ask"] and bottom >= q["ask"]):
                 raise Blocked(f"{ex}: no price below the market is available")
-            return round(q["down"], 1)
+            return round(bottom, 1)
         if side == "SELL":  # TOUCH: alone at the front of the queue, so our counterparty trades with this order
-            r = q["ask"] - TICK if q["ask"] else q["bid"] + TICK if q["bid"] else q["close"]
+            r = q["ask"] - TICK if q["ask"] else q["bid"] + TICK if q["bid"] else idle
             ok = r > q["bid"]
         else:
-            r = q["bid"] + TICK if q["bid"] else q["ask"] - TICK if q["ask"] else q["close"]
+            r = q["bid"] + TICK if q["bid"] else q["ask"] - TICK if q["ask"] else idle
             ok = not q["ask"] or r < q["ask"]
         if not r or round(r, 1) <= 0 or not ok:
             raise Blocked(f"{ex}: bid and ask are one tick apart, so a private fill cannot be arranged. Try another symbol")
@@ -587,19 +599,29 @@ class LiveGateway:
         return self._new_order(client, side, qty, before) if ok else Outcome(False, reason=text)
 
     def bulk_sell(self, client: str, ex: str, qtys: List[int]) -> List[str]:
+        """Uploads one bulk order file. Each sell gets its own price, so the ids come back in file order."""
         before = set(self.orders(client))
-        if config.IS_CI or config.AUTO_DEFAULT or not sys.stdin.isatty():
-            raise Blocked("SN-01 needs a person for the bulk upload step; run it from an interactive console")
-        print(f"\n  >>> MANUAL STEP: bulk upload {len(qtys)} {ex} SELL orders for client {client}, {self.symbol}, "
-              f"quantities {qtys}, price {self.rate('SELL', ex, HIGH):.1f}.")
-        input("  >>> Press ENTER here once the upload is accepted: ")
-        end = time.time() + 20
-        while time.time() < end:
-            ids = [i for i, o in self.orders(client).items() if i not in before and o.side == "SELL" and o.exchange == ex and o.is_open]
-            if len(ids) == len(qtys):
-                return sorted(ids)
+        code, board = self.symbol.split(".")
+        high = self.rate("SELL", ex, HIGH)
+        prices = [round(high - i * TICK, 1) for i in range(len(qtys))]
+        rows = [f"{client},{code},{board},SELL,{q},{rate:.1f},{ex}" for q, rate in zip(qtys, prices)]
+        self._wait_turn(client, "SELL")
+        self.main.ask("bulk", "\r\n".join(["client code,symbol,board,order side,qty,price,exchange", *rows, ""]))
+        self.last_order[(client, "SELL")] = time.time()
+        fresh, end = {}, time.time() + 60  # by price
+        while time.time() < end and len(fresh) < len(qtys):
             time.sleep(0.5)
-        raise Blocked(f"Expected {len(qtys)} new open sells from the bulk upload")
+            fresh = {round(o.price, 1): o for i, o in self.orders(client).items()
+                     if i not in before and o.side == "SELL" and o.exchange == ex and o.status.lower() != "pending"}
+        closed = [f"{o.id} is {o.status} {o.remarks}" for o in fresh.values() if not o.is_open]
+        ids = [fresh[rate].id for rate in prices if rate in fresh]
+        if len(ids) == len(qtys) and not closed:
+            return ids
+        for o in fresh.values():
+            if o.is_open:
+                self.cancel(client, o.id)
+        raise Blocked(f"The bulk upload gave {len(ids)} of {len(qtys)} sells within 60 seconds. {'; '.join(closed)}"
+                      f" Check client {client} for open orders before the next run")
 
     def _wait_order(self, client: str, oid: str, test: Callable[[Order], bool], seconds: float = 12) -> Optional[Order]:
         end = time.time() + seconds
@@ -610,21 +632,21 @@ class LiveGateway:
             time.sleep(0.15)
         return None
 
-    def _simple(self, script: str, url: str, oid: str) -> Tuple[bool, str]:
-        self.main.js("__SNQ.closeWindows();")
+    def _send(self, script: str, url: str, oid: str) -> Tuple[bool, str]:
+        """Sends the request behind a YES button. The box itself is not used: when YES is clicked before the box has finished
+        opening, the page opens no further cancel or release box until it is reloaded."""
+        mark = int(self.main.js("return __SNQ.log.length;"))
         self.main.js(script, oid)
-        if not self.main.until("return !!__SNQ.confirmButton();", 5):
-            raise Blocked(f"No confirmation box for {url}")
-        return self.main.answer(url, self.main.confirm(url))
+        return self.main.answer(url, mark)
 
     def cancel(self, client: str, oid: str) -> Outcome:
-        ok, text = self._simple("cancel_order(arguments[0]);", "orders/cancel_order", oid)
+        ok, text = self._send("processCancelOrder([arguments[0]]);", "orders/cancel_order", oid)
         if ok and not self._wait_order(client, oid, lambda o: not o.is_open):
             return Outcome(False, oid, f"Cancel was accepted but the order is still open ({text})")
         return Outcome(ok, oid, text)
 
     def release(self, client: str, oid: str) -> Outcome:
-        ok, text = self._simple("unpark_order([arguments[0]]);", "orders/unpark_order", oid)
+        ok, text = self._send("$.post('orders/unpark_order', { device: user_device, order_ids: [arguments[0]] });", "orders/unpark_order", oid)
         if ok and not self._wait_order(client, oid, lambda o: o.status.lower() not in PARKED):
             return Outcome(False, oid, "The order is still parked after release")
         return Outcome(ok, oid, text)
@@ -640,11 +662,17 @@ class LiveGateway:
     def modify(self, client: str, oid: str, qty: float, price: str = HIGH, bad: bool = False) -> Outcome:
         before = self.orders(client)[oid]
         rates = [self.rate("SELL", before.exchange, price)]
-        if bad:  # off the tick, then above the circuit limit: prices the exchange itself refuses
-            rates = [round(rates[0] - TICK / 2, 2), round(rates[0] * 1.5, 1)]
+        if bad:  # the circuit limit when that is too far from the last trade, then off the tick, then above the circuit limit
+            high, up = rates[0], self.quotes()[before.exchange]["up"]
+            rates = [up] * (up > high + 1.5 * TICK) + [round(high - TICK / 2, 2), round(high * 1.5, 1)]
         last = Outcome(False, oid, "No modify was sent")
         for rate in rates:
-            refusal = self.main.prepare_modify(oid, qty, rate)
+            try:
+                refusal = self.main.prepare_modify(oid, qty, rate)
+            except Blocked as e:  # the window itself refused the price, so nothing was sent
+                if not bad:
+                    raise
+                refusal = str(e)
             if refusal:
                 last = Outcome(False, oid, refusal)
                 continue
@@ -693,12 +721,12 @@ class LiveGateway:
             if user and pwd:
                 if not oms_login.login(drv, user, pwd):
                     raise Blocked("The second browser could not log in with OMS_USERNAME_2")
-                oms_trade.navigate_to_trade_page(drv, force=True)
             else:
                 drv.get(config.BASE_URL)
                 for c in first.get_cookies():
                     drv.add_cookie({k: c[k] for k in ("name", "value", "path", "secure") if k in c})
                 drv.get(first.current_url)
+            oms_trade.navigate_to_trade_page(drv, force=True)
             b = Browser(drv, self.symbol)
             if not b.until("return typeof modify_order_window === 'function';", 15):
                 raise Blocked("The second browser did not reach the trade page. Set OMS_USERNAME_2 and OMS_PASSWORD_2")
@@ -864,14 +892,27 @@ class Run:
         self.steps: List[Step] = []
         self.note, self.forced = "", ""
         self.mine: List[Tuple[str, str]] = []
+        self.extra: Dict[str, float] = {}  # client, matured shares above the document's 100
 
     # --- recording ---
     def check(self, name: str, expected: str, actual: str, ok: bool) -> bool:
         self.steps.append(Step(name, expected, actual, PASS if ok else FAIL))
         return ok
 
+    def matured(self, client: str, shares: float) -> None:
+        """The document starts from 100 matured shares. A client with more keeps the surplus in every expected number."""
+        if client not in self.extra and shares > MATURE:
+            self.note = (f"{self.note} Client {client} starts with {shares:g} matured shares, not 100, "
+                         f"so expected numbers are {shares - MATURE:g} above the document's.").strip()
+        self.extra[client] = shares - MATURE
+
     def expect(self, name: str, client: str, ex: str, own: float, other: float) -> bool:
-        """Portfolio must settle on own/other (the traded exchange first) and stay there for two reads."""
+        """own/other are the document's numbers, the traded exchange first."""
+        extra = self.extra.get(client, 0)
+        return self.expect_exact(name, client, ex, own + extra, other + extra)
+
+    def expect_exact(self, name: str, client: str, ex: str, own: float, other: float) -> bool:
+        """Portfolio must settle on own/other and stay there for two reads."""
         want = (own, other) if ex == "DSE" else (other, own)
         got, hits = (0, 0), 0
         for _ in range(30 if self.gw.live else 1):
@@ -921,30 +962,43 @@ class Run:
         return not any(o.is_open for o in self.gw.orders(client).values())
 
     def fresh(self, not_this: str = "", main_first: bool = False) -> str:
-        """A client at 100 / 100 that has not traded today. The main client is kept for the 200 / 100 tests."""
+        """A client with equal saleable of at least 100 that has not traded today. The main client is kept for the 200 / 100 tests."""
         pool = [self.setup.main] + self.setup.fresh if main_first else self.setup.fresh + [self.setup.main]
         for c in dict.fromkeys(pool):
-            if c != not_this and self.gw.saleable(c) == (MATURE, MATURE) and not any(o.filled or o.is_open for o in self.gw.orders(c).values()):
+            if c == not_this:
+                continue
+            dse, cse = self.gw.saleable(c)
+            if dse == cse >= MATURE and not any(o.filled or o.is_open for o in self.gw.orders(c).values()):
+                self.matured(c, dse)
                 return c
-        raise Blocked("No client is at 100 / 100 without trades today. Add one to SN_FRESH_CLIENTS")
+        raise Blocked("This needs a client with at least 100 shares and no trades today in this symbol. Add one to the other clients")
+
+    def _oversold(self, client: str) -> bool:
+        """More sold than bought today on one exchange: a new buy would first cover that, so the client is no clean start."""
+        orders = self.gw.orders(client).values()
+        return any(sum(o.filled if o.side == "BUY" else -o.filled for o in orders if o.exchange == ex) < 0 for ex in ("DSE", "CSE"))
 
     def bought(self, ex: str) -> str:
-        """A client at 200 / 100 (the traded exchange first), buying the missing shares when that is enough."""
+        """A client 100 higher on the traded exchange (200 / 100 in the document), buying the missing shares when that is enough."""
         seen = []
         for c in dict.fromkeys([self.setup.main] + self.setup.fresh):
             if not self._idle(c):
                 seen.append(f"{c} has open orders")
                 continue
+            if self._oversold(c):
+                seen.append(f"{c} has sold more than it bought today")
+                continue
             p = self.gw.saleable(c)
             own, other = p if ex == "DSE" else (p[1], p[0])
-            if other == MATURE and MATURE <= own <= 2 * MATURE:
-                if own < 2 * MATURE:
-                    self.gw.buy_fill(c, 2 * MATURE - own, ex)
+            if MATURE <= other <= own <= other + MATURE:
+                self.matured(c, other)
+                if own < other + MATURE:
+                    self.gw.buy_fill(c, other + MATURE - own, ex)
                 if not self.expect(f"Start: client {c}", c, ex, 2 * MATURE, MATURE):
                     raise Blocked("The starting position was not reached")
                 return c
             seen.append(f"{c} is at {show(p)}")
-        raise Blocked(f"No client can start at 200 / 100 for {ex}: {'; '.join(seen)}")
+        raise Blocked(f"No client can start 100 higher on {ex} than on the other exchange: {'; '.join(seen)}")
 
     def foreign(self) -> str:
         c = self.setup.foreign
@@ -1056,7 +1110,7 @@ def sn06(r: Run, ex: str = "DSE") -> None:
     c = r.bought(ex)
     oid = r.sell(c, 50, ex)
     r.expect("1. Sell 50", c, ex, 150, 100)
-    sell, mod = r.gw.race(c, 150, ex, oid, 200)
+    sell, mod = r.gw.race(c, 150 + r.extra[c], ex, oid, 200 + r.extra[c])  # each fits alone, both together do not
     if sell.order_id:
         r.mine.append((c, sell.order_id))
     race_checks(r, c, "2. ")
@@ -1064,16 +1118,18 @@ def sn06(r: Run, ex: str = "DSE") -> None:
     r.check("2. Only one goes through", "one accepted, one refused", won, sell.ok != mod.ok)
     if sell.ok != mod.ok:
         r.check("2. The other shows an error", "error text", (mod if sell.ok else sell).reason or "none", bool((mod if sell.ok else sell).reason))
-        r.expect("2. All 200 are now on sale", c, ex, 0, 0)
+        r.expect_exact("2. Everything is now on sale", c, ex, 0, 0)
 
 
 def sn07(r: Run) -> None:
     c = r.foreign()
-    if r.gw.saleable(c) != (MATURE, MATURE) or not r._idle(c):
-        raise Blocked(f"Foreign client {c} must be at 100 / 100 with no open orders")
+    dse, cse = r.gw.saleable(c)
+    if not dse == cse >= MATURE or not r._idle(c):
+        raise Blocked(f"Foreign client {c} must have at least 100 shares, the same on DSE and CSE, and no open orders")
+    r.matured(c, dse)
     r.gw.buy_fill(c, 100, "DSE")
     r.expect("1. After buying 100", c, "DSE", 100, 100)
-    r.try_sell("2. Sell 150", c, 150, "DSE")
+    r.try_sell(f"2. Sell {150 + r.extra[c]:g}", c, 150 + r.extra[c], "DSE")
     o = r.gw.place(c, "SELL", 100, "DSE")
     if o.order_id:
         r.mine.append((c, o.order_id))
@@ -1182,14 +1238,14 @@ def sn11(r: Run) -> None:
                 raise
             break
         oid = r.sell(c, 10, "DSE")
-        sell, _ = r.gw.race(c, 80, "Priority", oid, 90)
+        sell, _ = r.gw.race(c, 80, "Priority", oid, 90 + r.extra[c])  # each fits alone, both together do not
         if sell.order_id:
             r.mine.append((c, sell.order_id))
         r.gw.pause(3)
         sells = [o for o in r.gw.orders(c).values() if o.side == "SELL"]
         r.mine += [(c, o.id) for o in sells if o.is_open]
         used = sum(o.held for o in sells)
-        r.check(f"Round {n}: open plus filled sells", "<= 100", f"{used:g}", used <= 100)
+        r.check(f"Round {n}: open plus filled sells", f"<= {100 + r.extra[c]:g}", f"{used:g}", used <= 100 + r.extra[c])
         race_checks(r, c, f"Round {n}: ")
         for o in sells:
             if o.is_open:
@@ -1234,12 +1290,13 @@ def ex_allow_list(r: Run) -> None:
     r.gw.allow_only(listed)
     for c in (listed, unlisted):
         r.gw.buy_fill(c, 100, "DSE")
-    o = r.gw.place(listed, "SELL", 200, "DSE")
+    qty, too_many = 200 + r.extra[listed], 200 + r.extra[unlisted]
+    o = r.gw.place(listed, "SELL", qty, "DSE")
     if o.order_id:
         r.mine.append((listed, o.order_id))
-    r.must(o, f"Listed client {listed}: sell 200")
+    r.must(o, f"Listed client {listed}: sell {qty:g}")
     r.expect(f"Unlisted client {unlisted}: after buying 100", unlisted, "DSE", 100, 100)
-    r.try_sell(f"Unlisted client {unlisted}: sell 200", unlisted, 200, "DSE")
+    r.try_sell(f"Unlisted client {unlisted}: sell {too_many:g}", unlisted, too_many, "DSE")
 
 
 def ex_netting_off(r: Run) -> None:
@@ -1248,7 +1305,7 @@ def ex_netting_off(r: Run) -> None:
     r.gw.set_mode("NONE")
     r.gw.buy_fill(c, 100, "DSE")
     r.expect("After buying 100", c, "DSE", 100, 100)
-    r.try_sell("Sell 200", c, 200, "DSE")
+    r.try_sell(f"Sell {200 + r.extra[c]:g}", c, 200 + r.extra[c], "DSE")
 
 
 def ex_cse_parking(r: Run) -> None:
@@ -1306,7 +1363,7 @@ def cc02(r: Run) -> None:
 def cc03(r: Run) -> None:
     c = r.bought("DSE")
     oid = r.sell(c, 80, "DSE")
-    r.refused("Modify 80 to 201", r.gw.modify(c, oid, 201))
+    r.refused(f"Modify 80 to {201 + r.extra[c]:g}", r.gw.modify(c, oid, 201 + r.extra[c]))
     r.expect("Nothing changed", c, "DSE", 120, 100)
     r.cancel(c, oid)
     r.expect("After the cancel", c, "DSE", 200, 100)
@@ -1314,14 +1371,14 @@ def cc03(r: Run) -> None:
 
 def cc04(r: Run) -> None:
     c = r.bought("DSE")
-    r.try_sell("Sell 201, one too many", c, 201, "DSE")
+    r.try_sell(f"Sell {201 + r.extra[c]:g}, one too many", c, 201 + r.extra[c], "DSE")
     r.expect("Nothing changed", c, "DSE", 200, 100)
 
 
 def cc05(r: Run) -> None:
     c = r.bought("DSE")
-    oid = r.sell(c, 200, "DSE")
-    r.expect("Sell all 200 on DSE", c, "DSE", 0, 0)
+    oid = r.sell(c, 200 + r.extra[c], "DSE")
+    r.expect_exact("Sell everything on DSE", c, "DSE", 0, 0)
     r.try_sell("Sell 1 more on CSE", c, 1, "CSE")
     r.cancel(c, oid)
     r.expect("After the cancel", c, "DSE", 200, 100)
@@ -1385,14 +1442,30 @@ def cc11(r: Run) -> None:
 
 
 SCENARIOS: List[Tuple[str, str, Callable[[Run], None]]] = [
-    # The order matters live: the main client is reused at 200 / 100, and SN-11 uses up whatever clean clients are left
-    ("SN-02", "A buy filled while a sell was waiting", sn02),
+    # In the document's order: the issues, the extra areas, then the corner cases. A client that has traded cannot be used
+    # again for SN-02, SN-10, SN-11, EX-01 SN-02, EX-04 and EX-05 on the same day, so a full run needs several clients.
     ("SN-01", "Two sells close together, then one cancelled", sn01),
+    ("SN-02", "A buy filled while a sell was waiting", sn02),
     ("SN-03", "Cancelling a sell right after placing it", sn03),
     ("SN-04 A", "Modifying a sell", sn04a),
     ("SN-04 B", "Modifying a partly filled sell", sn04b),
     ("SN-05", "Cancelling after a rejected modify", sn05),
     ("SN-06", "Two sell requests at the same moment", sn06),
+    ("SN-07", "Foreign clients must not net", sn07),
+    ("SN-08", "Foreign clients' parked orders", sn08),
+    ("SN-09", "Foreign clients' priority buys", sn09),
+    ("SN-10", "A priority sell did not move to the other exchange", sn10),
+    ("SN-11", "A priority sell ignored the client's other open sells", sn11),
+    ("EX-01 SN-01", "Netting on CSE: two sells, one cancelled", lambda r: sn01(r, "CSE")),
+    ("EX-01 SN-02", "Netting on CSE: buy filled while a sell was waiting", lambda r: sn02(r, "CSE")),
+    ("EX-01 SN-03", "Netting on CSE: cancel right after placing", lambda r: sn03(r, "CSE")),
+    ("EX-01 SN-04 A", "Netting on CSE: modifying a sell", lambda r: sn04a(r, "CSE")),
+    ("EX-01 SN-04 B", "Netting on CSE: modifying a partly filled sell", lambda r: sn04b(r, "CSE")),
+    ("EX-02", "Next day", ex_next_day),
+    ("EX-03", "Cash", ex_cash),
+    ("EX-04", "Client allow-list", ex_allow_list),
+    ("EX-05", "Netting off", ex_netting_off),
+    ("EX-06", "CSE parked orders", ex_cse_parking),
     ("CC-01", "Corner: cancel the first of two sells", cc01),
     ("CC-02", "Corner: cancel the same order twice", cc02),
     ("CC-03", "Corner: modify above saleable", cc03),
@@ -1404,21 +1477,6 @@ SCENARIOS: List[Tuple[str, str, Callable[[Run], None]]] = [
     ("CC-09", "Corner: modify the price only", cc09),
     ("CC-10", "Corner: modify below the filled quantity", cc10),
     ("CC-11", "Corner: several modifies in a row", cc11),
-    ("EX-03", "Cash", ex_cash),
-    ("SN-07", "Foreign clients must not net", sn07),
-    ("SN-08", "Foreign clients' parked orders", sn08),
-    ("SN-09", "Foreign clients' priority buys", sn09),
-    ("SN-10", "A priority sell did not move to the other exchange", sn10),
-    ("EX-04", "Client allow-list", ex_allow_list),
-    ("EX-05", "Netting off", ex_netting_off),
-    ("EX-01 SN-02", "Netting on CSE: buy filled while a sell was waiting", lambda r: sn02(r, "CSE")),
-    ("EX-01 SN-01", "Netting on CSE: two sells, one cancelled", lambda r: sn01(r, "CSE")),
-    ("EX-01 SN-03", "Netting on CSE: cancel right after placing", lambda r: sn03(r, "CSE")),
-    ("EX-01 SN-04 A", "Netting on CSE: modifying a sell", lambda r: sn04a(r, "CSE")),
-    ("EX-01 SN-04 B", "Netting on CSE: modifying a partly filled sell", lambda r: sn04b(r, "CSE")),
-    ("EX-02", "Next day", ex_next_day),
-    ("EX-06", "CSE parked orders", ex_cse_parking),
-    ("SN-11", "A priority sell ignored the client's other open sells", sn11),
 ]
 BEFORE_OPEN = ("SN-08", "EX-06", "EX-02")
 
@@ -1465,9 +1523,10 @@ def print_scorecard(runs: List[Run]) -> None:
 # =============================================================================
 # 6. OFFLINE SELF-TEST
 # =============================================================================
-def _simulate(sid: str, bugs: Tuple[str, ...] = ()) -> Run:
+def _simulate(sid: str, bugs: Tuple[str, ...] = (), mature: float = MATURE) -> Run:
     _, title, fn = next(s for s in SCENARIOS if s[0] == sid)
     gw = SimGateway(bugs)
+    gw.mature = mature
     setup = Setup("N0", [f"N{i}" for i in range(1, 25)], "F1", True)
     if sid in ("SN-08", "EX-06"):
         gw.is_open = False
@@ -1519,19 +1578,23 @@ def _random_walk(seed: int, steps: int = 400) -> bool:
 def test_scrip_netting_qa_offline(verbose: bool = False) -> bool:
     print("\n=== SCRIP NETTING QA: OFFLINE SELF-TEST (simulated broker, not the platform) ===")
     failures = []
-    for sid, _, _ in SCENARIOS:
-        r = _simulate(sid)
-        want = REVIEW if sid == "EX-03" else PASS
-        if verbose or r.status != want:
-            print_run(r)
-        if r.status != want:
-            failures.append(f"{sid} gave {r.status} on correct behaviour")
-    print(f"  Correct broker : {len(SCENARIOS) - len(failures)}/{len(SCENARIOS)} scenarios give the expected result")
+    for mature in (MATURE, BIG):
+        good = 0
+        for sid, _, _ in SCENARIOS:
+            r = _simulate(sid, mature=mature)
+            ok = r.status == (REVIEW if sid == "EX-03" else PASS)
+            if (verbose and mature == MATURE) or not ok:
+                print_run(r)
+            good += ok
+            if not ok:
+                failures.append(f"{sid} gave {r.status} on correct behaviour with {mature} matured shares")
+        print(f"  Correct broker : {good}/{len(SCENARIOS)} scenarios give the expected result with {mature} matured shares")
     bugs = [("SN-01", "SN-01"), ("SN-02", "SN-02"), ("SN-03", "SN-03"), ("SN-04", "SN-04 A"), ("SN-04", "SN-04 B"), ("SN-05", "SN-05"),
             ("SN-06", "SN-06"), ("SN-07", "SN-07"), ("SN-08", "SN-08"), ("SN-09", "SN-09"), ("SN-10", "SN-10"), ("SN-11", "SN-11"),
             ("SN-01", "EX-01 SN-01"), ("SN-02", "EX-01 SN-02"), ("SN-03", "EX-01 SN-03"), ("SN-04", "EX-01 SN-04 A"), ("SN-04", "EX-01 SN-04 B"),
             ("SN-01", "CC-01"), ("SN-03", "CC-02"), ("SN-04", "CC-11")]
-    missed = [f"bug {b} was not caught by {s}" for b, s in bugs if _simulate(s, (b,)).status != FAIL]
+    missed = [f"bug {b} was not caught by {s}" for b, s in bugs
+              if any(_simulate(s, (b,), m).status != FAIL for m in (MATURE, BIG))]
     print(f"  Broken broker  : {len(bugs) - len(missed)}/{len(bugs)} injected bugs are caught")
     walks = [s for s in range(200) if not _random_walk(s)]
     print(f"  Random orders  : {200 - len(walks)}/200 random sequences keep the rules")
@@ -1606,8 +1669,8 @@ def run_console(driver) -> None:
     ask = config.read_line_with_timeout
     print("\n=== 5. SCRIP NETTING QA (SN-01..SN-11, EXTRA AREAS, CORNER CASES) ===")
     print("  1. Offline self-test, no orders [ENTER=Default]")
-    print("  2. Live: run everything")
-    print("  3. Live: choose scenarios, for example SN-03,SN-04,CC-06")
+    print("  2. Live: run everything in serial order, SN-01 first")
+    print("  3. Live: choose scenarios, for example SN-01,SN-02,SN-03")
     print("  4. Live: before-open and next-day checks (SN-08, EX-06, EX-02)")
     print("  0. Back")
     ch = ask("Enter Choice (0-4, ENTER=1): ", "1")
@@ -1622,16 +1685,16 @@ def run_console(driver) -> None:
         print("[SCRIP NETTING QA] No scenario matches that choice.")
         return
     env = os.environ.get
-    symbol = ask(f"Symbol (ENTER={env('SN_SYMBOL', 'GP')}): ", env("SN_SYMBOL", "GP")).upper()
+    symbol = ask(f"Symbol (ENTER={env('SN_SYMBOL', 'IDLC')}): ", env("SN_SYMBOL", "IDLC")).upper()
     symbol = symbol if "." in symbol else f"{symbol}.PUBLIC"
-    main = ask("Main client, holding 100 matured shares: ", env("SN_CLIENT", ""))
+    main = ask(f"Main client, holding at least 100 shares (ENTER={env('SN_CLIENT', '34649')}): ", env("SN_CLIENT", "34649"))
     if not main:
         print("[SCRIP NETTING QA] A main client is required.")
         return
-    fresh = [x.strip() for x in ask("Other clients at 100 / 100, comma separated: ", env("SN_FRESH_CLIENTS", "")).split(",") if x.strip()]
-    foreign = ask("Foreign (type F) client at 100 / 100: ", env("SN_FOREIGN_CLIENT", ""))
-    buyer = ask("Counterparty that buys: ", env("SN_COUNTER_BUYER", ""))
-    seller = ask("Counterparty that sells: ", env("SN_COUNTER_SELLER", ""))
+    fresh = [x.strip() for x in ask("Other clients with at least 100 shares and no trades today, comma separated: ", env("SN_FRESH_CLIENTS", "")).split(",") if x.strip()]
+    foreign = ask("Foreign (type F) client with at least 100 shares: ", env("SN_FOREIGN_CLIENT", ""))
+    buyer = ask(f"Counterparty that buys (ENTER={env('SN_COUNTER_BUYER', '00600')}): ", env("SN_COUNTER_BUYER", "00600"))
+    seller = ask(f"Counterparty that sells (ENTER={env('SN_COUNTER_SELLER', '00600')}): ", env("SN_COUNTER_SELLER", "00600"))
     settings = ask("Allow RMS setting changes? They affect everyone on this server (1=YES, ENTER=NO): ", "0") == "1"
     pwd = ask("RMS password (ENTER=12345): ", "12345") if settings else "12345"
     print(f"\n[CONFIRM] {len(chosen)} scenario(s) will place, modify and cancel REAL orders on {config.BASE_URL}")
@@ -1642,6 +1705,13 @@ def run_console(driver) -> None:
     import oms_trade
     if not oms_trade.is_already_on_trade_page(driver):
         oms_trade.navigate_to_trade_page(driver, force=True)
+    ready = "return typeof modify_order_window === 'function' && typeof processCancelOrder === 'function';"
+    if not driver.execute_script(ready):  # the home address can still show the dashboard
+        oms_trade.navigate_to_trade_page(driver, force=True)
+        time.sleep(3)
+    if not driver.execute_script(ready):
+        print("[SCRIP NETTING QA] The trade page did not open. No orders were placed.")
+        return
     run_live(driver, chosen, Setup(main, fresh, foreign, settings, _load_state()), LiveGateway(driver, symbol, buyer, seller, pwd))
 
 

@@ -51,16 +51,16 @@ import org.openqa.selenium.support.ui.WebDriverWait;
  * PENDING (first half done, run again after the market opens).
  *
  * Live settings (environment variables or prompts):
- *   SN_SYMBOL, SN_CLIENT                  main client, holding exactly 100 matured shares
- *   SN_FRESH_CLIENTS                      comma list, each at 100 / 100 with no buy today (one is used up per scenario)
- *   SN_FOREIGN_CLIENT                     a type F client at 100 / 100
+ *   SN_SYMBOL, SN_CLIENT                  main client, holding at least 100 matured shares
+ *   SN_FRESH_CLIENTS                      comma list, each with at least 100 and no trades today (one is used up per scenario)
+ *   SN_FOREIGN_CLIENT                     a type F client with at least 100
  *   SN_COUNTER_BUYER, SN_COUNTER_SELLER   clients that take the other side when a fill is needed
  *   OMS_USERNAME_2, OMS_PASSWORD_2        second browser login; without it the second browser shares the first session
  *   SN_MARKET_OPEN, SN_MARKET_CLOSE       Dhaka time, default 10:00 and 14:20
  */
 public class Scrip_Netting_QA {
     static final String PASS = "PASS", FAIL = "FAIL", BLOCKED = "BLOCKED", REVIEW = "REVIEW", PENDING = "PENDING";
-    static final int MATURE = 100;
+    static final int MATURE = 100, BIG = 472; // the document's starting shares, and a bigger holding for the self-test
     static int repeats = 20;
     static final long ORDER_GAP_MS = 3200; // the order window allows one order per client and side every 3 seconds
     static final double TICK = 0.1;
@@ -103,7 +103,7 @@ public class Scrip_Netting_QA {
         static Outcome no(String id, String reason) { return new Outcome(false, id, reason, false); }
     }
 
-    static class Quote { double bid, bidQty, ask, askQty, up, down, close; }
+    static class Quote { double bid, bidQty, ask, askQty, up, down, close, last; }
 
     interface Gateway {
         boolean live();
@@ -152,6 +152,7 @@ public class Scrip_Netting_QA {
         String mode = "INDIVIDUAL", allowed;
         boolean parking, isOpen = true;
         int seq;
+        double mature = MATURE;
         final double dseBidQty = 30, bestAskQty = 20;
 
         SimGateway(String... bugs) { this.bugs = new HashSet<>(Arrays.asList(bugs)); }
@@ -171,7 +172,7 @@ public class Scrip_Netting_QA {
         @Override public boolean live() { return false; }
 
         @Override public double[] saleable(String client) {
-            double[] s = expectedSaleable(MATURE, new double[] {sum(client, "BUY", "DSE"), sum(client, "BUY", "CSE")},
+            double[] s = expectedSaleable(mature, new double[] {sum(client, "BUY", "DSE"), sum(client, "BUY", "CSE")},
                     new double[] {sum(client, "SELL", "DSE"), sum(client, "SELL", "CSE")}, nets(client));
             double d = drift.getOrDefault(client, 0.0);
             return new double[] {s[0] + d, s[1] + d};
@@ -415,7 +416,7 @@ public class Scrip_Netting_QA {
   Q.saleable = function (client, symbol, done) {
     function portfolio(ex) {
       return $.ajax({ url: 'shared/getsaleable/', data: { clientcode: client, exchange: ex }, dataType: 'json' }).then(function (r) {
-        var rows = Array.isArray(r) ? r : ((r && r.data) || []), v = null;
+        var rows = [].concat.apply([], Array.isArray(r) ? r : ((r && r.data) || [])), v = null; // the platform nests the rows one level
         rows.forEach(function (x) { if (x && clean(x.symbol) === clean(symbol)) v = num('saleable_qty' in x ? x.saleable_qty : x.qty); });
         return v;
       });
@@ -429,9 +430,15 @@ public class Scrip_Netting_QA {
     var p = symbol.split('.');
     $.getJSON('shared/getsymboldata/', { mkt_group: p[1], mkt_symbol: p[0] }, function (d) {
       function side(x) { return { bid: num(d[x + 'bid_price']) || 0, bidQty: num(d[x + 'bid_qty']) || 0, ask: num(d[x + 'ask_price']) || 0, askQty: num(d[x + 'ask_qty']) || 0,
-        up: num(d[x + 'circuit_up']) || 0, down: num(d[x + 'circuit_down']) || 0, close: num(d[x + 'close']) || 0 }; }
+        up: num(d[x + 'circuit_up']) || 0, down: num(d[x + 'circuit_down']) || 0, close: num(d[x + 'close']) || 0, last: num(d[x + 'ltp']) || 0 }; }
       done({ DSE: side(''), CSE: side('cse_') });
     }).fail(Q.fail(done));
+  };
+  Q.bulk = function (csv, done) {
+    var form = new FormData();
+    form.append('bulk_order_csv_upload', new File([csv], 'bulk_order.csv', { type: 'text/csv' }));
+    $.ajax({ url: '/broker_it/bulk_orders_upload/', type: 'POST', data: form, processData: false, contentType: false })
+      .done(function () { done(true); }).fail(function (x) { done({ error: 'HTTP ' + x.status + ' ' + String(x.responseText || '').slice(0, 300) }); });
   };
   Q.cash = function (client, done) { $.getJSON('shared/getclientdata/', { cln_code: client }, function (d) { done(num(d.b_limit)); }).fail(Q.fail(done)); };
 })();
@@ -590,14 +597,13 @@ public class Scrip_Netting_QA {
         final Browser main;
         Browser second;
         final String buyer, seller, password;
-        final Scanner sc;
         final Map<String, Long> lastOrder = new HashMap<>();
         Map<String, Object> appBefore;
         String addedClient = "", mismatch = "";
 
         LiveGateway(WebDriver driver, Scanner sc, String symbol, String buyer, String seller, String password) {
             this.main = new Browser(driver, symbol);
-            this.sc = sc; this.buyer = buyer; this.seller = seller; this.password = password;
+            this.buyer = buyer; this.seller = seller; this.password = password;
         }
 
         @Override public boolean live() { return true; }
@@ -622,7 +628,7 @@ public class Scrip_Netting_QA {
                 Map<?, ?> m = (Map<?, ?>) r.get(ex);
                 Quote q = new Quote();
                 q.bid = num(m.get("bid")); q.bidQty = num(m.get("bidQty")); q.ask = num(m.get("ask")); q.askQty = num(m.get("askQty"));
-                q.up = num(m.get("up")); q.down = num(m.get("down")); q.close = num(m.get("close"));
+                q.up = num(m.get("up")); q.down = num(m.get("down")); q.close = num(m.get("close")); q.last = num(m.get("last"));
                 out.put(ex, q);
             }
             return out;
@@ -645,19 +651,23 @@ public class Scrip_Netting_QA {
         // --- prices ---
         double rate(String side, String ex, Price price) {
             Quote q = quotes().get("Priority".equals(ex) ? "DSE" : ex);
+            // Besides the circuit limits, prices more than about 10% from the last trade are rejected
+            double top = q.last > 0 ? Math.min(q.up, Math.floor(q.last * 11 + 1e-6) / 10 - TICK) : q.up;
+            double bottom = q.last > 0 ? Math.max(q.down, Math.ceil(q.last * 9 - 1e-6) / 10 + TICK) : q.down;
             if (price == Price.HIGH || price == Price.HIGH_ALT) {
-                double r = q.up - (price == Price.HIGH_ALT ? TICK : 0);
-                if (q.up == 0 || r <= q.bid) throw new Blocked(ex + ": no price above the market is available (limit " + q.up + ", bid " + q.bid + ")");
+                double r = top - (price == Price.HIGH_ALT ? TICK : 0);
+                if (q.up == 0 || r <= q.bid) throw new Blocked(ex + ": no price above the market is available (limit " + fmt(top) + ", bid " + q.bid + ")");
                 return round(r, 10);
             }
             if (price == Price.LOW) {
-                if (q.down == 0 || (q.ask > 0 && q.down >= q.ask)) throw new Blocked(ex + ": no price below the market is available");
-                return round(q.down, 10);
+                if (q.down == 0 || (q.ask > 0 && bottom >= q.ask)) throw new Blocked(ex + ": no price below the market is available");
+                return round(bottom, 10);
             }
             // TOUCH: alone at the front of the queue, so our counterparty trades with this order
             boolean sell = "SELL".equals(side);
-            double r = sell ? (q.ask > 0 ? q.ask - TICK : q.bid > 0 ? q.bid + TICK : q.close)
-                            : (q.bid > 0 ? q.bid + TICK : q.ask > 0 ? q.ask - TICK : q.close);
+            double idle = q.last > 0 ? q.last : q.close;
+            double r = sell ? (q.ask > 0 ? q.ask - TICK : q.bid > 0 ? q.bid + TICK : idle)
+                            : (q.bid > 0 ? q.bid + TICK : q.ask > 0 ? q.ask - TICK : idle);
             r = round(r, 10);
             boolean ok = sell ? r > q.bid : q.ask == 0 || r < q.ask;
             if (r <= 0 || !ok) throw new Blocked(ex + ": bid and ask are one tick apart, so a private fill cannot be arranged. Try another symbol");
@@ -702,28 +712,36 @@ public class Scrip_Netting_QA {
             return a.ok ? newOrder(client, side, qty, before) : Outcome.no("", a.reason);
         }
 
+        /** Uploads one bulk order file. Each sell gets its own price, so the ids come back in file order. */
         @Override public List<String> bulkSell(String client, String ex, int... qtys) {
-            if (sc == null || OMSwebmain.isAutoDefaultEnabled()) {
-                throw new Blocked("SN-01 needs a person for the bulk upload step; run it from an interactive console");
-            }
             Set<String> before = new HashSet<>(orders(client).keySet());
-            System.out.printf("%n  >>> MANUAL STEP: bulk upload %d %s SELL orders for client %s, %s, quantities %s, price %s.%n",
-                    qtys.length, ex, client, main.symbol, Arrays.toString(qtys), Scrip_Netting_QA.rate(rate("SELL", ex, Price.HIGH)));
-            System.out.print("  >>> Press ENTER here once the upload is accepted: ");
-            sc.nextLine();
-            long end = System.currentTimeMillis() + 20000;
-            while (System.currentTimeMillis() < end) {
-                List<String> ids = new ArrayList<>();
-                for (Order o : orders(client).values()) {
-                    if (!before.contains(o.id) && "SELL".equals(o.side) && o.exchange.equals(ex) && o.isOpen()) ids.add(o.id);
-                }
-                if (ids.size() == qtys.length) {
-                    Collections.sort(ids);
-                    return ids;
-                }
-                sleep(500);
+            String[] symbol = main.symbol.split("\\.");
+            StringBuilder csv = new StringBuilder("client code,symbol,board,order side,qty,price,exchange\r\n");
+            double high = rate("SELL", ex, Price.HIGH);
+            List<String> prices = new ArrayList<>();
+            for (int q : qtys) {
+                prices.add(Scrip_Netting_QA.rate(high - prices.size() * TICK));
+                csv.append(String.join(",", client, symbol[0], symbol[1], "SELL", String.valueOf(q), prices.get(prices.size() - 1), ex)).append("\r\n");
             }
-            throw new Blocked("Expected " + qtys.length + " new open sells from the bulk upload");
+            waitTurn(client, "SELL");
+            main.ask("bulk", csv.toString());
+            lastOrder.put(client + "|SELL", System.currentTimeMillis());
+            Map<String, Order> fresh = new LinkedHashMap<>(); // by price
+            long end = System.currentTimeMillis() + 60000;
+            while (System.currentTimeMillis() < end && fresh.size() < qtys.length) {
+                sleep(500);
+                fresh.clear();
+                for (Order o : orders(client).values()) {
+                    if (!before.contains(o.id) && "SELL".equals(o.side) && o.exchange.equals(ex) && !"pending".equalsIgnoreCase(o.status)) fresh.put(Scrip_Netting_QA.rate(o.price), o);
+                }
+            }
+            List<String> ids = new ArrayList<>(), closed = new ArrayList<>();
+            for (Order o : fresh.values()) if (!o.isOpen()) closed.add(o.id + " is " + o.status + " " + o.remarks);
+            for (String price : prices) if (fresh.containsKey(price)) ids.add(fresh.get(price).id);
+            if (ids.size() == qtys.length && closed.isEmpty()) return ids;
+            for (Order o : fresh.values()) if (o.isOpen()) cancel(client, o.id);
+            throw new Blocked("The bulk upload gave " + ids.size() + " of " + qtys.length + " sells within 60 seconds. " + String.join("; ", closed)
+                    + " Check client " + client + " for open orders before the next run");
         }
 
         private Order waitOrder(String client, String id, Predicate<Order> test) {
@@ -736,15 +754,18 @@ public class Scrip_Netting_QA {
             return null;
         }
 
-        private Outcome simple(String script, String url, String id) {
-            main.js("__SNQ.closeWindows();");
+        /**
+         * Sends the request behind a YES button. The box itself is not used: when YES is clicked before the box has finished
+         * opening, the page opens no further cancel or release box until it is reloaded.
+         */
+        private Outcome send(String script, String url, String id) {
+            long mark = (long) num(main.js("return __SNQ.log.length;"));
             main.js(script, id);
-            if (main.until("return !!__SNQ.confirmButton();", 5) == null) throw new Blocked("No confirmation box for " + url);
-            return main.answer(url, main.confirm(url, 0));
+            return main.answer(url, mark);
         }
 
         @Override public Outcome cancel(String client, String id) {
-            Outcome a = simple("cancel_order(arguments[0]);", "orders/cancel_order", id);
+            Outcome a = send("processCancelOrder([arguments[0]]);", "orders/cancel_order", id);
             if (a.ok && waitOrder(client, id, o -> !o.isOpen()) == null) {
                 return Outcome.no(id, "Cancel was accepted but the order is still open (" + a.reason + ")");
             }
@@ -752,7 +773,7 @@ public class Scrip_Netting_QA {
         }
 
         @Override public Outcome release(String client, String id) {
-            Outcome a = simple("unpark_order([arguments[0]]);", "orders/unpark_order", id);
+            Outcome a = send("$.post('orders/unpark_order', { device: user_device, order_ids: [arguments[0]] });", "orders/unpark_order", id);
             if (a.ok && waitOrder(client, id, o -> !PARKED.contains(o.status.toLowerCase(Locale.ROOT))) == null) {
                 return Outcome.no(id, "The order is still parked after release");
             }
@@ -769,12 +790,19 @@ public class Scrip_Netting_QA {
 
         @Override public Outcome modify(String client, String id, double qty, Price price, boolean bad) {
             Order before = orders(client).get(id);
-            double r = rate("SELL", before.exchange, price);
-            // bad: off the tick, then above the circuit limit, which are prices the exchange itself refuses
-            double[] rates = bad ? new double[] {round(r - TICK / 2, 100), round(r * 1.5, 10)} : new double[] {r};
+            double r = rate("SELL", before.exchange, price), up = quotes().get(before.exchange).up;
+            // bad: the circuit limit when that is too far from the last trade, then off the tick, then above the circuit limit
+            double[] rates = !bad ? new double[] {r} : new double[] {up > r + 1.5 * TICK ? up : 0, round(r - TICK / 2, 100), round(r * 1.5, 10)};
             Outcome last = Outcome.no(id, "No modify was sent");
             for (double rate : rates) {
-                String refusal = main.prepareModify(id, qty, rate);
+                if (rate == 0) continue;
+                String refusal;
+                try {
+                    refusal = main.prepareModify(id, qty, rate);
+                } catch (Blocked e) { // the window itself refused the price, so nothing was sent
+                    if (!bad) throw e;
+                    refusal = e.getMessage();
+                }
                 if (!refusal.isEmpty()) {
                     last = Outcome.no(id, refusal);
                     continue;
@@ -827,13 +855,13 @@ public class Scrip_Netting_QA {
                     sleep(1500);
                     ((JavascriptExecutor) drv).executeScript("var b = document.getElementById('continue_to_force_login'); if (b) b.click();");
                     sleep(1000);
-                    OMSweb_Trade.navigateToTradePage(drv, new WebDriverWait(drv, Duration.ofSeconds(10)), true);
                 } else {
                     for (Cookie c : first.manage().getCookies()) {
                         drv.manage().addCookie(new Cookie.Builder(c.getName(), c.getValue()).path(c.getPath()).isSecure(c.isSecure()).build());
                     }
                     drv.get(first.getCurrentUrl());
                 }
+                OMSweb_Trade.navigateToTradePage(drv, new WebDriverWait(drv, Duration.ofSeconds(10)), true);
                 Browser b = new Browser(drv, main.symbol);
                 if (b.until("return typeof modify_order_window === 'function';", 15) == null) {
                     throw new Blocked("The second browser did not reach the trade page. Set OMS_USERNAME_2 and OMS_PASSWORD_2");
@@ -1000,6 +1028,7 @@ public class Scrip_Netting_QA {
         final String sid, title;
         final List<Step> steps = new ArrayList<>();
         final Set<List<String>> mine = new LinkedHashSet<>(); // client, order id
+        final Map<String, Double> extra = new HashMap<>(); // client, matured shares above the document's 100
         String note = "", forced = "";
 
         Run(Gateway gw, Setup setup, String sid, String title) {
@@ -1012,8 +1041,22 @@ public class Scrip_Netting_QA {
             return ok;
         }
 
-        /** Portfolio must settle on own/other (the traded exchange first) and stay there for two reads. */
+        double extra(String client) { return extra.getOrDefault(client, 0.0); }
+
+        /** The document starts from 100 matured shares. A client with more keeps the surplus in every expected number. */
+        void matured(String client, double shares) {
+            if (extra.put(client, shares - MATURE) == null && shares > MATURE) {
+                addNote("Client " + client + " starts with " + fmt(shares) + " matured shares, not 100, so expected numbers are " + fmt(shares - MATURE) + " above the document's.");
+            }
+        }
+
+        /** own/other are the document's numbers, the traded exchange first. */
         boolean expect(String name, String client, String ex, double own, double other) {
+            return expectExact(name, client, ex, own + extra(client), other + extra(client));
+        }
+
+        /** Portfolio must settle on own/other and stay there for two reads. */
+        boolean expectExact(String name, String client, String ex, double own, double other) {
             double[] want = "DSE".equals(ex) ? new double[] {own, other} : new double[] {other, own}, got = want;
             int hits = 0;
             for (int i = 0; i < (gw.live() ? 30 : 1) && hits < 2; i++) {
@@ -1078,16 +1121,26 @@ public class Scrip_Netting_QA {
             return pool;
         }
 
-        /** A client at 100 / 100 that has not traded today. The main client is kept for the 200 / 100 tests. */
+        /** A client with equal saleable of at least 100 that has not traded today. The main client is kept for the 200 / 100 tests. */
         String fresh(String notThis, boolean mainFirst) {
             for (String c : pool(mainFirst)) {
-                if (!c.equals(notThis) && Arrays.equals(gw.saleable(c), new double[] {MATURE, MATURE})
-                        && gw.orders(c).values().stream().noneMatch(o -> o.filled > 0 || o.isOpen())) return c;
+                if (c.equals(notThis)) continue;
+                double[] p = gw.saleable(c);
+                if (p[0] < MATURE || p[0] != p[1] || gw.orders(c).values().stream().anyMatch(o -> o.filled > 0 || o.isOpen())) continue;
+                matured(c, p[0]);
+                return c;
             }
-            throw new Blocked("No client is at 100 / 100 without trades today. Add one to SN_FRESH_CLIENTS");
+            throw new Blocked("This needs a client with at least 100 shares and no trades today in this symbol. Add one to the other clients");
         }
 
-        /** A client at 200 / 100 (the traded exchange first), buying the missing shares when that is enough. */
+        /** More sold than bought today on one exchange: a new buy would first cover that, so the client is no clean start. */
+        private boolean oversold(String client) {
+            Collection<Order> all = gw.orders(client).values();
+            return List.of("DSE", "CSE").stream().anyMatch(ex -> all.stream().filter(o -> o.exchange.equals(ex))
+                    .mapToDouble(o -> "BUY".equals(o.side) ? o.filled : -o.filled).sum() < 0);
+        }
+
+        /** A client 100 higher on the traded exchange (200 / 100 in the document), buying the missing shares when that is enough. */
         String bought(String ex) {
             List<String> seen = new ArrayList<>();
             for (String c : pool(true)) {
@@ -1095,16 +1148,21 @@ public class Scrip_Netting_QA {
                     seen.add(c + " has open orders");
                     continue;
                 }
+                if (oversold(c)) {
+                    seen.add(c + " has sold more than it bought today");
+                    continue;
+                }
                 double[] p = gw.saleable(c);
                 double own = "DSE".equals(ex) ? p[0] : p[1], other = "DSE".equals(ex) ? p[1] : p[0];
-                if (other == MATURE && own >= MATURE && own <= 2 * MATURE) {
-                    if (own < 2 * MATURE) gw.buyFill(c, 2 * MATURE - own, ex);
+                if (other >= MATURE && own >= other && own <= other + MATURE) {
+                    matured(c, other);
+                    if (own < other + MATURE) gw.buyFill(c, other + MATURE - own, ex);
                     if (!expect("Start: client " + c, c, ex, 2 * MATURE, MATURE)) throw new Blocked("The starting position was not reached");
                     return c;
                 }
                 seen.add(c + " is at " + show(p));
             }
-            throw new Blocked("No client can start at 200 / 100 for " + ex + ": " + String.join("; ", seen));
+            throw new Blocked("No client can start 100 higher on " + ex + " than on the other exchange: " + String.join("; ", seen));
         }
 
         String foreign() {
@@ -1216,24 +1274,26 @@ public class Scrip_Netting_QA {
     static void sn06(Run r) {
         String c = r.bought("DSE"), id = r.sell(c, 50, "DSE");
         r.expect("1. Sell 50", c, "DSE", 150, 100);
-        Outcome[] o = r.gw.race(c, 150, "DSE", id, 200);
+        Outcome[] o = r.gw.race(c, 150 + r.extra(c), "DSE", id, 200 + r.extra(c)); // each fits alone, both together do not
         r.track(c, o[0]);
         raceChecks(r, c, "2. ");
         String won = "new sell " + (o[0].ok ? "accepted" : "refused") + ", modify " + (o[1].ok ? "accepted" : "refused");
         if (!r.check("2. Only one goes through", "one accepted, one refused", won, o[0].ok != o[1].ok)) return;
         String error = (o[0].ok ? o[1] : o[0]).reason;
         r.check("2. The other shows an error", "error text", error.isEmpty() ? "none" : error, !error.isEmpty());
-        r.expect("2. All 200 are now on sale", c, "DSE", 0, 0);
+        r.expectExact("2. Everything is now on sale", c, "DSE", 0, 0);
     }
 
     static void sn07(Run r) {
         String c = r.foreign();
-        if (!Arrays.equals(r.gw.saleable(c), new double[] {MATURE, MATURE}) || !r.idle(c)) {
-            throw new Blocked("Foreign client " + c + " must be at 100 / 100 with no open orders");
+        double[] start = r.gw.saleable(c);
+        if (start[0] < MATURE || start[0] != start[1] || !r.idle(c)) {
+            throw new Blocked("Foreign client " + c + " must have at least 100 shares, the same on DSE and CSE, and no open orders");
         }
+        r.matured(c, start[0]);
         r.gw.buyFill(c, 100, "DSE");
         r.expect("1. After buying 100", c, "DSE", 100, 100);
-        r.trySell("2. Sell 150", c, 150, "DSE");
+        r.trySell("2. Sell " + fmt(150 + r.extra(c)), c, 150 + r.extra(c), "DSE");
         Outcome o = r.place(c, "SELL", 100, "DSE", Price.HIGH);
         r.track(c, o);
         r.must(o, "3. Sell 100");
@@ -1347,14 +1407,14 @@ public class Scrip_Netting_QA {
                 break;
             }
             String id = r.sell(c, 10, "DSE");
-            Outcome[] o = r.gw.race(c, 80, "Priority", id, 90);
+            Outcome[] o = r.gw.race(c, 80, "Priority", id, 90 + r.extra(c)); // each fits alone, both together do not
             r.track(c, o[0]);
             r.gw.pause(3);
             List<Order> sells = new ArrayList<>(r.gw.orders(c).values());
             sells.removeIf(x -> !"SELL".equals(x.side));
             for (Order x : sells) if (x.isOpen()) r.mine.add(List.of(c, x.id));
             double used = sells.stream().mapToDouble(Order::held).sum();
-            r.check("Round " + n + ": open plus filled sells", "<= 100", fmt(used), used <= 100);
+            r.check("Round " + n + ": open plus filled sells", "<= " + fmt(100 + r.extra(c)), fmt(used), used <= 100 + r.extra(c));
             raceChecks(r, c, "Round " + n + ": ");
             for (Order x : sells) if (x.isOpen()) r.gw.cancel(c, x.id);
             done++;
@@ -1399,11 +1459,12 @@ public class Scrip_Netting_QA {
         r.gw.allowOnly(listed);
         r.gw.buyFill(listed, 100, "DSE");
         r.gw.buyFill(unlisted, 100, "DSE");
-        Outcome o = r.place(listed, "SELL", 200, "DSE", Price.HIGH);
+        double qty = 200 + r.extra(listed), tooMany = 200 + r.extra(unlisted);
+        Outcome o = r.place(listed, "SELL", qty, "DSE", Price.HIGH);
         r.track(listed, o);
-        r.must(o, "Listed client " + listed + ": sell 200");
+        r.must(o, "Listed client " + listed + ": sell " + fmt(qty));
         r.expect("Unlisted client " + unlisted + ": after buying 100", unlisted, "DSE", 100, 100);
-        r.trySell("Unlisted client " + unlisted + ": sell 200", unlisted, 200, "DSE");
+        r.trySell("Unlisted client " + unlisted + ": sell " + fmt(tooMany), unlisted, tooMany, "DSE");
     }
 
     static void exNettingOff(Run r) {
@@ -1412,7 +1473,7 @@ public class Scrip_Netting_QA {
         r.gw.setMode("NONE");
         r.gw.buyFill(c, 100, "DSE");
         r.expect("After buying 100", c, "DSE", 100, 100);
-        r.trySell("Sell 200", c, 200, "DSE");
+        r.trySell("Sell " + fmt(200 + r.extra(c)), c, 200 + r.extra(c), "DSE");
     }
 
     static void exCseParking(Run r) {
@@ -1474,7 +1535,7 @@ public class Scrip_Netting_QA {
 
     static void cc03(Run r) {
         String c = r.bought("DSE"), id = r.sell(c, 80, "DSE");
-        r.refused("Modify 80 to 201", r.gw.modify(c, id, 201));
+        r.refused("Modify 80 to " + fmt(201 + r.extra(c)), r.gw.modify(c, id, 201 + r.extra(c)));
         r.expect("Nothing changed", c, "DSE", 120, 100);
         r.cancel(c, id);
         r.expect("After the cancel", c, "DSE", 200, 100);
@@ -1482,13 +1543,13 @@ public class Scrip_Netting_QA {
 
     static void cc04(Run r) {
         String c = r.bought("DSE");
-        r.trySell("Sell 201, one too many", c, 201, "DSE");
+        r.trySell("Sell " + fmt(201 + r.extra(c)) + ", one too many", c, 201 + r.extra(c), "DSE");
         r.expect("Nothing changed", c, "DSE", 200, 100);
     }
 
     static void cc05(Run r) {
-        String c = r.bought("DSE"), id = r.sell(c, 200, "DSE");
-        r.expect("Sell all 200 on DSE", c, "DSE", 0, 0);
+        String c = r.bought("DSE"), id = r.sell(c, 200 + r.extra(c), "DSE");
+        r.expectExact("Sell everything on DSE", c, "DSE", 0, 0);
         r.trySell("Sell 1 more on CSE", c, 1, "CSE");
         r.cancel(c, id);
         r.expect("After the cancel", c, "DSE", 200, 100);
@@ -1553,15 +1614,31 @@ public class Scrip_Netting_QA {
         Scenario(String id, String title, Body body) { this.id = id; this.title = title; this.body = body; }
     }
 
-    // The order matters live: the main client is reused at 200 / 100, and SN-11 uses up whatever clean clients are left
+    // In the document's order: the issues, the extra areas, then the corner cases. A client that has traded cannot be used
+    // again for SN-02, SN-10, SN-11, EX-01 SN-02, EX-04 and EX-05 on the same day, so a full run needs several clients.
     static final List<Scenario> SCENARIOS = List.of(
-            new Scenario("SN-02", "A buy filled while a sell was waiting", r -> sn02(r, "DSE")),
             new Scenario("SN-01", "Two sells close together, then one cancelled", r -> sn01(r, "DSE")),
+            new Scenario("SN-02", "A buy filled while a sell was waiting", r -> sn02(r, "DSE")),
             new Scenario("SN-03", "Cancelling a sell right after placing it", r -> sn03(r, "DSE")),
             new Scenario("SN-04 A", "Modifying a sell", r -> sn04a(r, "DSE")),
             new Scenario("SN-04 B", "Modifying a partly filled sell", r -> sn04b(r, "DSE")),
             new Scenario("SN-05", "Cancelling after a rejected modify", Scrip_Netting_QA::sn05),
             new Scenario("SN-06", "Two sell requests at the same moment", Scrip_Netting_QA::sn06),
+            new Scenario("SN-07", "Foreign clients must not net", Scrip_Netting_QA::sn07),
+            new Scenario("SN-08", "Foreign clients' parked orders", Scrip_Netting_QA::sn08),
+            new Scenario("SN-09", "Foreign clients' priority buys", Scrip_Netting_QA::sn09),
+            new Scenario("SN-10", "A priority sell did not move to the other exchange", Scrip_Netting_QA::sn10),
+            new Scenario("SN-11", "A priority sell ignored the client's other open sells", Scrip_Netting_QA::sn11),
+            new Scenario("EX-01 SN-01", "Netting on CSE: two sells, one cancelled", r -> sn01(r, "CSE")),
+            new Scenario("EX-01 SN-02", "Netting on CSE: buy filled while a sell was waiting", r -> sn02(r, "CSE")),
+            new Scenario("EX-01 SN-03", "Netting on CSE: cancel right after placing", r -> sn03(r, "CSE")),
+            new Scenario("EX-01 SN-04 A", "Netting on CSE: modifying a sell", r -> sn04a(r, "CSE")),
+            new Scenario("EX-01 SN-04 B", "Netting on CSE: modifying a partly filled sell", r -> sn04b(r, "CSE")),
+            new Scenario("EX-02", "Next day", Scrip_Netting_QA::exNextDay),
+            new Scenario("EX-03", "Cash", Scrip_Netting_QA::exCash),
+            new Scenario("EX-04", "Client allow-list", Scrip_Netting_QA::exAllowList),
+            new Scenario("EX-05", "Netting off", Scrip_Netting_QA::exNettingOff),
+            new Scenario("EX-06", "CSE parked orders", Scrip_Netting_QA::exCseParking),
             new Scenario("CC-01", "Corner: cancel the first of two sells", Scrip_Netting_QA::cc01),
             new Scenario("CC-02", "Corner: cancel the same order twice", Scrip_Netting_QA::cc02),
             new Scenario("CC-03", "Corner: modify above saleable", Scrip_Netting_QA::cc03),
@@ -1572,22 +1649,7 @@ public class Scrip_Netting_QA {
             new Scenario("CC-08", "Corner: an unfilled buy is not saleable", Scrip_Netting_QA::cc08),
             new Scenario("CC-09", "Corner: modify the price only", Scrip_Netting_QA::cc09),
             new Scenario("CC-10", "Corner: modify below the filled quantity", Scrip_Netting_QA::cc10),
-            new Scenario("CC-11", "Corner: several modifies in a row", Scrip_Netting_QA::cc11),
-            new Scenario("EX-03", "Cash", Scrip_Netting_QA::exCash),
-            new Scenario("SN-07", "Foreign clients must not net", Scrip_Netting_QA::sn07),
-            new Scenario("SN-08", "Foreign clients' parked orders", Scrip_Netting_QA::sn08),
-            new Scenario("SN-09", "Foreign clients' priority buys", Scrip_Netting_QA::sn09),
-            new Scenario("SN-10", "A priority sell did not move to the other exchange", Scrip_Netting_QA::sn10),
-            new Scenario("EX-04", "Client allow-list", Scrip_Netting_QA::exAllowList),
-            new Scenario("EX-05", "Netting off", Scrip_Netting_QA::exNettingOff),
-            new Scenario("EX-01 SN-02", "Netting on CSE: buy filled while a sell was waiting", r -> sn02(r, "CSE")),
-            new Scenario("EX-01 SN-01", "Netting on CSE: two sells, one cancelled", r -> sn01(r, "CSE")),
-            new Scenario("EX-01 SN-03", "Netting on CSE: cancel right after placing", r -> sn03(r, "CSE")),
-            new Scenario("EX-01 SN-04 A", "Netting on CSE: modifying a sell", r -> sn04a(r, "CSE")),
-            new Scenario("EX-01 SN-04 B", "Netting on CSE: modifying a partly filled sell", r -> sn04b(r, "CSE")),
-            new Scenario("EX-02", "Next day", Scrip_Netting_QA::exNextDay),
-            new Scenario("EX-06", "CSE parked orders", Scrip_Netting_QA::exCseParking),
-            new Scenario("SN-11", "A priority sell ignored the client's other open sells", Scrip_Netting_QA::sn11));
+            new Scenario("CC-11", "Corner: several modifies in a row", Scrip_Netting_QA::cc11));
     static final String BEFORE_OPEN = "SN-08,EX-06,EX-02";
 
     static Run runOne(Gateway gw, Setup setup, Scenario s) {
@@ -1634,9 +1696,12 @@ public class Scrip_Netting_QA {
     // =========================================================================
     // 6. OFFLINE SELF-TEST
     // =========================================================================
-    private static Run simulate(String sid, String... bugs) {
+    private static Run simulate(String sid, String... bugs) { return simulate(MATURE, sid, bugs); }
+
+    private static Run simulate(double mature, String sid, String... bugs) {
         Scenario s = SCENARIOS.stream().filter(x -> x.id.equals(sid)).findFirst().orElseThrow();
         SimGateway gw = new SimGateway(bugs);
+        gw.mature = mature;
         List<String> fresh = new ArrayList<>();
         for (int i = 1; i < 25; i++) fresh.add("N" + i);
         Setup setup = new Setup("N0", fresh, "F1", true, new Properties());
@@ -1698,20 +1763,24 @@ public class Scrip_Netting_QA {
     public static boolean testScripNettingQaOffline(boolean verbose) {
         System.out.println("\n=== SCRIP NETTING QA: OFFLINE SELF-TEST (simulated broker, not the platform) ===");
         List<String> failures = new ArrayList<>();
-        for (Scenario s : SCENARIOS) {
-            Run r = simulate(s.id);
-            boolean ok = r.status().equals("EX-03".equals(s.id) ? REVIEW : PASS);
-            if (verbose || !ok) printRun(r);
-            if (!ok) failures.add(s.id + " gave " + r.status() + " on correct behaviour");
+        for (int mature : new int[] {MATURE, BIG}) {
+            int good = 0;
+            for (Scenario s : SCENARIOS) {
+                Run r = simulate(mature, s.id);
+                boolean ok = r.status().equals("EX-03".equals(s.id) ? REVIEW : PASS);
+                if ((verbose && mature == MATURE) || !ok) printRun(r);
+                if (ok) good++;
+                else failures.add(s.id + " gave " + r.status() + " on correct behaviour with " + mature + " matured shares");
+            }
+            System.out.printf("  Correct broker : %d/%d scenarios give the expected result with %d matured shares%n", good, SCENARIOS.size(), mature);
         }
-        System.out.printf("  Correct broker : %d/%d scenarios give the expected result%n", SCENARIOS.size() - failures.size(), SCENARIOS.size());
         String[][] bugs = {{"SN-01", "SN-01"}, {"SN-02", "SN-02"}, {"SN-03", "SN-03"}, {"SN-04", "SN-04 A"}, {"SN-04", "SN-04 B"}, {"SN-05", "SN-05"},
                 {"SN-06", "SN-06"}, {"SN-07", "SN-07"}, {"SN-08", "SN-08"}, {"SN-09", "SN-09"}, {"SN-10", "SN-10"}, {"SN-11", "SN-11"},
                 {"SN-01", "EX-01 SN-01"}, {"SN-02", "EX-01 SN-02"}, {"SN-03", "EX-01 SN-03"}, {"SN-04", "EX-01 SN-04 A"}, {"SN-04", "EX-01 SN-04 B"},
                 {"SN-01", "CC-01"}, {"SN-03", "CC-02"}, {"SN-04", "CC-11"}};
         int caught = 0, kept = 0;
         for (String[] b : bugs) {
-            if (FAIL.equals(simulate(b[1], b[0]).status())) caught++;
+            if (FAIL.equals(simulate(b[1], b[0]).status()) && FAIL.equals(simulate(BIG, b[1], b[0]).status())) caught++;
             else failures.add("bug " + b[0] + " was not caught by " + b[1]);
         }
         System.out.printf("  Broken broker  : %d/%d injected bugs are caught%n", caught, bugs.length);
@@ -1819,8 +1888,8 @@ public class Scrip_Netting_QA {
     public static void main(WebDriver driver, Scanner sc) {
         System.out.println("\n=== 5. SCRIP NETTING QA (SN-01..SN-11, EXTRA AREAS, CORNER CASES) ===");
         System.out.println("  1. Offline self-test, no orders [ENTER=Default]");
-        System.out.println("  2. Live: run everything");
-        System.out.println("  3. Live: choose scenarios, for example SN-03,SN-04,CC-06");
+        System.out.println("  2. Live: run everything in serial order, SN-01 first");
+        System.out.println("  3. Live: choose scenarios, for example SN-01,SN-02,SN-03");
         System.out.println("  4. Live: before-open and next-day checks (SN-08, EX-06, EX-02)");
         System.out.println("  0. Back");
         String ch = prompt(driver, sc, "Enter Choice (0-4, ENTER=1): ", "1");
@@ -1835,17 +1904,17 @@ public class Scrip_Netting_QA {
             System.out.println("[SCRIP NETTING QA] No scenario matches that choice.");
             return;
         }
-        String symbol = prompt(driver, sc, "Symbol (ENTER=" + env("SN_SYMBOL", "GP") + "): ", env("SN_SYMBOL", "GP")).toUpperCase(Locale.ROOT);
+        String symbol = prompt(driver, sc, "Symbol (ENTER=" + env("SN_SYMBOL", "IDLC") + "): ", env("SN_SYMBOL", "IDLC")).toUpperCase(Locale.ROOT);
         if (!symbol.contains(".")) symbol += ".PUBLIC";
-        String client = prompt(driver, sc, "Main client, holding 100 matured shares: ", env("SN_CLIENT", ""));
+        String client = prompt(driver, sc, "Main client, holding at least 100 shares (ENTER=" + env("SN_CLIENT", "34649") + "): ", env("SN_CLIENT", "34649"));
         if (client.isEmpty()) {
             System.out.println("[SCRIP NETTING QA] A main client is required.");
             return;
         }
-        List<String> fresh = split(prompt(driver, sc, "Other clients at 100 / 100, comma separated: ", env("SN_FRESH_CLIENTS", "")));
-        String foreign = prompt(driver, sc, "Foreign (type F) client at 100 / 100: ", env("SN_FOREIGN_CLIENT", ""));
-        String buyer = prompt(driver, sc, "Counterparty that buys: ", env("SN_COUNTER_BUYER", ""));
-        String seller = prompt(driver, sc, "Counterparty that sells: ", env("SN_COUNTER_SELLER", ""));
+        List<String> fresh = split(prompt(driver, sc, "Other clients with at least 100 shares and no trades today, comma separated: ", env("SN_FRESH_CLIENTS", "")));
+        String foreign = prompt(driver, sc, "Foreign (type F) client with at least 100 shares: ", env("SN_FOREIGN_CLIENT", ""));
+        String buyer = prompt(driver, sc, "Counterparty that buys (ENTER=" + env("SN_COUNTER_BUYER", "00600") + "): ", env("SN_COUNTER_BUYER", "00600"));
+        String seller = prompt(driver, sc, "Counterparty that sells (ENTER=" + env("SN_COUNTER_SELLER", "00600") + "): ", env("SN_COUNTER_SELLER", "00600"));
         boolean settings = "1".equals(prompt(driver, sc, "Allow RMS setting changes? They affect everyone on this server (1=YES, ENTER=NO): ", "0"));
         String pwd = settings ? prompt(driver, sc, "RMS password (ENTER=12345): ", "12345") : "12345";
         System.out.printf("%n[CONFIRM] %d scenario(s) will place, modify and cancel REAL orders on %s%n", chosen.size(), driver.getCurrentUrl());
@@ -1856,6 +1925,15 @@ public class Scrip_Netting_QA {
         }
         if (!OMSweb_Trade.isAlreadyOnTradePage(driver)) {
             OMSweb_Trade.navigateToTradePage(driver, new WebDriverWait(driver, Duration.ofSeconds(10)), true);
+        }
+        String ready = "return typeof modify_order_window === 'function' && typeof processCancelOrder === 'function';";
+        if (!Boolean.TRUE.equals(((JavascriptExecutor) driver).executeScript(ready))) { // the home address can still show the dashboard
+            OMSweb_Trade.navigateToTradePage(driver, new WebDriverWait(driver, Duration.ofSeconds(10)), true);
+            sleep(3000);
+        }
+        if (!Boolean.TRUE.equals(((JavascriptExecutor) driver).executeScript(ready))) {
+            System.out.println("[SCRIP NETTING QA] The trade page did not open. No orders were placed.");
+            return;
         }
         runLive(chosen, new Setup(client, fresh, foreign, settings, loadState()), new LiveGateway(driver, sc, symbol, buyer, seller, pwd));
     }
