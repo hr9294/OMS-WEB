@@ -117,6 +117,8 @@ public class Scrip_Netting_QA {
         void fill(String client, String id, double qty);
         void buyFill(String client, double qty, String ex);
         String netting(String client, String id);
+        /** Why a buy by this client on this exchange would not become saleable today; empty when it would, null when RMS cannot be read. */
+        default String noNetting(String client, String ex) { return ""; }
         /** True when a counterparty can place the bids that a Priority sell by this client needs. */
         default boolean offersBids(String client) { return false; }
         /** Adds the missing bids: 30 on DSE and 80 on CSE. Returns client and order id of each. */
@@ -445,6 +447,25 @@ public class Scrip_Netting_QA {
     $.ajax({ url: '/broker_it/bulk_orders_upload/', type: 'POST', data: form, processData: false, contentType: false })
       .done(function () { done(true); }).fail(function (x) { done({ error: 'HTTP ' + x.status + ' ' + String(x.responseText || '').slice(0, 300) }); });
   };
+  // Read only. Why a buy by this client on this exchange would not become saleable today, or an empty reason.
+  Q.nets = function (client, symbol, ex, done) {
+    var ticker = symbol.split('.')[0];
+    $.when($.getJSON('/settings/broker_config_settings', { keyword: 'NETTING' }),
+      $.getJSON('/rms/netting_allowed_ticker', { page: 1, limit: 100, ticker: ticker, net_type: 'applicable', exchange: ex }),
+      $.getJSON('/rms/netting_blocked_clients', { page: 1, per_page: 100, search_blocked_clients: client })).then(function (a, b, c) {
+      var set = {}, data = (a[0] && a[0].data) || {}, tickers = b[0] && b[0].data && b[0].data.items, list = c[0] && c[0].data, out = [];
+      Object.keys(data).forEach(function (k) { [].concat(data[k]).forEach(function (s) { if (s && s.key) set[s.key] = String(s.value); }); });
+      var mode = set.DAY_NETTING_SETTINGS, on = set['IS_' + ex + '_DAY_NETTING_ENABLED'];
+      if (!mode || !on || !tickers || !list || !list.records) return done({ unknown: true });
+      if (mode.toUpperCase() === 'NONE') out.push('DAY_NETTING_SETTINGS is NONE');
+      if (on.toLowerCase() !== 'true') out.push('IS_' + ex + '_DAY_NETTING_ENABLED is off');
+      if (!tickers.some(function (t) { return t.ticker === ticker && t.exchange === ex; })) out.push(ticker + ' is not an applicable ' + ex + ' symbol');
+      var listed = list.records.some(function (r) { return String(r.client_code) === client; }), allowed = String(list.is_netting_clients) === 'true';
+      if (allowed && !listed) out.push(client + ' is not on the Allowed list');
+      if (!allowed && listed) out.push(client + ' is on the Disallowed list');
+      done({ reason: out.join(', ') });
+    }, function () { done({ unknown: true }); });
+  };
   Q.cash = function (client, done) { $.getJSON('shared/getclientdata/', { cln_code: client }, function (d) { done(num(d.b_limit)); }).fail(Q.fail(done)); };
 })();
 """;
@@ -625,6 +646,11 @@ public class Scrip_Netting_QA {
         }
 
         @Override public Map<String, Order> orders(String client) { return main.orders(client); }
+
+        @Override public String noNetting(String client, String ex) {
+            Map<?, ?> r = (Map<?, ?>) main.ask("nets", client, main.symbol, ex);
+            return r.get("unknown") != null ? null : text(r.get("reason"));
+        }
 
         @Override public Map<String, Quote> quotes() {
             Map<?, ?> r = (Map<?, ?>) main.ask("quotes", main.symbol);
@@ -1053,6 +1079,7 @@ public class Scrip_Netting_QA {
         final Set<List<String>> mine = new LinkedHashSet<>(); // client, order id
         final Map<String, Double> extra = new HashMap<>(); // client, matured shares above the document's 100
         String note = "", forced = "";
+        static final String UNREAD = "The RMS netting settings could not be read, so they were not checked.";
 
         Run(Gateway gw, Setup setup, String sid, String title) {
             this.gw = gw; this.setup = setup; this.sid = sid; this.title = title;
@@ -1145,17 +1172,42 @@ public class Scrip_Netting_QA {
         }
 
         /** A client with equal saleable of at least 100 that has not traded today. The main client is kept for the 200 / 100 tests. */
-        String fresh(String notThis, boolean mainFirst) { return clean(notThis, mainFirst, false); }
+        String fresh(String notThis, boolean mainFirst) { return clean(notThis, mainFirst, false, ""); }
+
+        /** Same, for a client whose buy on this exchange must become saleable today. */
+        String freshNetting(String ex, boolean mainFirst) { return clean("", mainFirst, false, ex); }
+
+        /** Empty when RMS lets this client net on this exchange. */
+        private String noNetting(String client, String ex) {
+            String why = gw.noNetting(client, ex);
+            if (why == null && !note.contains(UNREAD)) addNote(UNREAD);
+            return why == null ? "" : why;
+        }
+
+        /** The starting position. When it is not reached, the test itself never began. */
+        void start(String name, String client, String ex, double own, double other) {
+            if (expect(name, client, ex, own, other)) return;
+            Step s = steps.remove(steps.size() - 1);
+            steps.add(new Step(s.name, s.expected, s.actual, BLOCKED));
+            throw new Blocked("Stopped at the start: the setup buy filled, but the shares did not become saleable. No sell of this test was placed, so it says nothing yet about \"" + title + "\"");
+        }
 
         /** soldOk also takes a client that only sold today, for tests that ask for no buy today. */
-        String clean(String notThis, boolean mainFirst, boolean soldOk) {
+        String clean(String notThis, boolean mainFirst, boolean soldOk, String netEx) {
+            List<String> off = new ArrayList<>();
             for (String c : pool(mainFirst)) {
                 if (c.equals(notThis)) continue;
                 double[] p = gw.saleable(c);
                 if (p[0] < MATURE || p[0] != p[1] || gw.orders(c).values().stream().anyMatch(o -> o.isOpen() || (o.filled > 0 && !(soldOk && "SELL".equals(o.side))))) continue;
+                String why = netEx.isEmpty() ? "" : noNetting(c, netEx);
+                if (!why.isEmpty()) {
+                    if (!off.contains(why)) off.add(why);
+                    continue;
+                }
                 matured(c, p[0]);
                 return c;
             }
+            if (!off.isEmpty()) throw new Blocked("No order was placed: shares bought today on " + netEx + " would not become saleable. " + String.join("; ", off) + ". See RMS, Netting");
             throw new Blocked("This needs a client with at least 100 shares and no trades today in this symbol. Add one to the other clients");
         }
 
@@ -1181,9 +1233,14 @@ public class Scrip_Netting_QA {
                 double[] p = gw.saleable(c);
                 double own = "DSE".equals(ex) ? p[0] : p[1], other = "DSE".equals(ex) ? p[1] : p[0];
                 if (other >= MATURE && own >= other && own <= other + MATURE) {
+                    String why = noNetting(c, ex);
+                    if (!why.isEmpty()) {
+                        seen.add(why);
+                        continue;
+                    }
                     matured(c, other);
                     if (own < other + MATURE) gw.buyFill(c, other + MATURE - own, ex);
-                    if (!expect("Start: client " + c, c, ex, 2 * MATURE, MATURE)) throw new Blocked("The starting position was not reached");
+                    start("Start: client " + c, c, ex, 2 * MATURE, MATURE);
                     return c;
                 }
                 seen.add(c + " is at " + show(p));
@@ -1241,7 +1298,7 @@ public class Scrip_Netting_QA {
     }
 
     static void sn02(Run r, String ex) {
-        String c = r.fresh("", "DSE".equals(ex));
+        String c = r.freshNetting(ex, "DSE".equals(ex));
         String id = r.sell(c, 80, ex, Price.HIGH, true);
         r.expect("1. Parked sell of 80", c, ex, 20, 20);
         r.gw.buyFill(c, 50, ex);
@@ -1415,10 +1472,10 @@ public class Scrip_Netting_QA {
         if (d.up > 0 && d.up <= s.down) {
             throw new Blocked("DSE can never have the best bid in this symbol today: its highest price is " + d.up + " and the lowest on CSE is " + s.down + ". Use another symbol");
         }
-        String c = r.fresh("", false);
+        String c = r.freshNetting("CSE", false);
         if (!r.gw.offersBids(c)) waitForDseBid(r);
         r.gw.buyFill(c, 100, "CSE");
-        if (!r.expect("Start: 100 bought on CSE", c, "DSE", 100, 200)) return;
+        r.start("Start: 100 bought on CSE", c, "DSE", 100, 200);
         r.mine.addAll(r.gw.offerBids(c));
         waitForDseBid(r);
         Set<String> before = r.gw.orders(c).keySet();
@@ -1443,7 +1500,7 @@ public class Scrip_Netting_QA {
         for (int n = 1; n <= repeats && !FAIL.equals(r.status()); n++) {
             String c;
             try {
-                c = r.clean("", false, true);
+                c = r.clean("", false, true, "");
             } catch (Blocked e) {
                 if (done == 0) throw e;
                 break;
@@ -1516,7 +1573,7 @@ public class Scrip_Netting_QA {
 
     static void exNettingOff(Run r) {
         r.needsSettings();
-        String c = r.fresh("", false);
+        String c = r.freshNetting("DSE", false);
         r.gw.setMode("NONE");
         r.gw.buyFill(c, 100, "DSE");
         r.expect("After buying 100", c, "DSE", 100, 100);
@@ -2026,7 +2083,7 @@ public class Scrip_Netting_QA {
             System.out.println("[SCRIP NETTING QA] A main client is required.");
             return;
         }
-        List<String> fresh = split(prompt(driver, sc, "Other clients with at least 100 shares and no trades today, comma separated (ENTER=" + env("SN_FRESH_CLIENTS", pri ? "37315" : "none") + "): ", env("SN_FRESH_CLIENTS", pri ? "37315" : "")));
+        List<String> fresh = split(prompt(driver, sc, "Other clients with at least 100 shares and no trades today, comma separated (ENTER=" + env("SN_FRESH_CLIENTS", pri ? "37315,24922" : "none") + "): ", env("SN_FRESH_CLIENTS", pri ? "37315,24922" : "")));
         String foreign = prompt(driver, sc, "Foreign (type F) client with at least 100 shares: ", env("SN_FOREIGN_CLIENT", ""));
         String buyer = prompt(driver, sc, "Counterparty that buys (ENTER=" + env("SN_COUNTER_BUYER", pri ? "34601" : "00600") + "): ", env("SN_COUNTER_BUYER", pri ? "34601" : "00600"));
         String seller = prompt(driver, sc, "Counterparty that sells (ENTER=" + env("SN_COUNTER_SELLER", pri ? "00508" : "00600") + "): ", env("SN_COUNTER_SELLER", pri ? "00508" : "00600"));

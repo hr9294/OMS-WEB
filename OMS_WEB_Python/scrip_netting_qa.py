@@ -204,6 +204,10 @@ class SimGateway:
     def netting(self, client: str, oid: str) -> str:
         return self.flags[oid]
 
+    def no_netting(self, client: str, ex: str) -> Optional[str]:
+        """Why a buy by this client on this exchange would not become saleable today; empty when it would, None when RMS cannot be read."""
+        return ""
+
     def offers_bids(self, client: str) -> bool:
         """True when a counterparty can place the bids that a Priority sell by this client needs."""
         return False
@@ -393,6 +397,25 @@ BRIDGE_JS = r"""
     form.append('bulk_order_csv_upload', new File([csv], 'bulk_order.csv', { type: 'text/csv' }));
     $.ajax({ url: '/broker_it/bulk_orders_upload/', type: 'POST', data: form, processData: false, contentType: false })
       .done(function () { done(true); }).fail(function (x) { done({ error: 'HTTP ' + x.status + ' ' + String(x.responseText || '').slice(0, 300) }); });
+  };
+  // Read only. Why a buy by this client on this exchange would not become saleable today, or an empty reason.
+  Q.nets = function (client, symbol, ex, done) {
+    var ticker = symbol.split('.')[0];
+    $.when($.getJSON('/settings/broker_config_settings', { keyword: 'NETTING' }),
+      $.getJSON('/rms/netting_allowed_ticker', { page: 1, limit: 100, ticker: ticker, net_type: 'applicable', exchange: ex }),
+      $.getJSON('/rms/netting_blocked_clients', { page: 1, per_page: 100, search_blocked_clients: client })).then(function (a, b, c) {
+      var set = {}, data = (a[0] && a[0].data) || {}, tickers = b[0] && b[0].data && b[0].data.items, list = c[0] && c[0].data, out = [];
+      Object.keys(data).forEach(function (k) { [].concat(data[k]).forEach(function (s) { if (s && s.key) set[s.key] = String(s.value); }); });
+      var mode = set.DAY_NETTING_SETTINGS, on = set['IS_' + ex + '_DAY_NETTING_ENABLED'];
+      if (!mode || !on || !tickers || !list || !list.records) return done({ unknown: true });
+      if (mode.toUpperCase() === 'NONE') out.push('DAY_NETTING_SETTINGS is NONE');
+      if (on.toLowerCase() !== 'true') out.push('IS_' + ex + '_DAY_NETTING_ENABLED is off');
+      if (!tickers.some(function (t) { return t.ticker === ticker && t.exchange === ex; })) out.push(ticker + ' is not an applicable ' + ex + ' symbol');
+      var listed = list.records.some(function (r) { return String(r.client_code) === client; }), allowed = String(list.is_netting_clients) === 'true';
+      if (allowed && !listed) out.push(client + ' is not on the Allowed list');
+      if (!allowed && listed) out.push(client + ' is on the Disallowed list');
+      done({ reason: out.join(', ') });
+    }, function () { done({ unknown: true }); });
   };
   Q.cash = function (client, done) { $.getJSON('shared/getclientdata/', { cln_code: client }, function (d) { done(num(d.b_limit)); }).fail(Q.fail(done)); };
 })();
@@ -720,6 +743,10 @@ class LiveGateway:
                 self.cancel(client, r.order_id)
             raise
 
+    def no_netting(self, client: str, ex: str) -> Optional[str]:
+        r = self.main.ask("nets", client, self.symbol, ex)
+        return None if r.get("unknown") else r["reason"]
+
     def offers_bids(self, client: str) -> bool:
         return self.buyer not in ("", client)
 
@@ -919,6 +946,9 @@ def show(p: Pair) -> str:
 SALEABLE_WORDS = re.compile(r"saleable|sellable|share|holding|quantity|qty|insufficient|exceed|stock|balance", re.I)
 
 
+UNREAD = "The RMS netting settings could not be read, so they were not checked."
+
+
 class Run:
     def __init__(self, gw, setup: Setup, sid: str, title: str):
         self.gw, self.setup, self.sid, self.title = gw, setup, sid, title
@@ -994,9 +1024,11 @@ class Run:
     def _idle(self, client: str) -> bool:
         return not any(o.is_open for o in self.gw.orders(client).values())
 
-    def fresh(self, not_this: str = "", main_first: bool = False, sold_ok: bool = False) -> str:
+    def fresh(self, not_this: str = "", main_first: bool = False, sold_ok: bool = False, net_ex: str = "") -> str:
         """A client with equal saleable of at least 100 that has not traded today. The main client is kept for the 200 / 100 tests.
-        sold_ok also takes a client that only sold today, for tests that ask for no buy today."""
+        sold_ok also takes a client that only sold today, for tests that ask for no buy today.
+        net_ex is the exchange where a buy by this client must become saleable today."""
+        off = []
         pool = [self.setup.main] + self.setup.fresh if main_first else self.setup.fresh + [self.setup.main]
         for c in dict.fromkeys(pool):
             if c == not_this:
@@ -1004,9 +1036,31 @@ class Run:
             dse, cse = self.gw.saleable(c)
             if dse == cse >= MATURE and not any(
                     o.is_open or (o.filled and not (sold_ok and o.side == "SELL")) for o in self.gw.orders(c).values()):
+                why = self._no_netting(c, net_ex) if net_ex else ""
+                if why:
+                    off.append(why)
+                    continue
                 self.matured(c, dse)
                 return c
+        if off:
+            raise Blocked(f"No order was placed: shares bought today on {net_ex} would not become saleable. {'; '.join(dict.fromkeys(off))}. See RMS, Netting")
         raise Blocked("This needs a client with at least 100 shares and no trades today in this symbol. Add one to the other clients")
+
+    def _no_netting(self, client: str, ex: str) -> str:
+        """Empty when RMS lets this client net on this exchange."""
+        why = self.gw.no_netting(client, ex)
+        if why is None and UNREAD not in self.note:
+            self.note = f"{self.note} {UNREAD}".strip()
+        return why or ""
+
+    def start(self, name: str, client: str, ex: str, own: float, other: float) -> None:
+        """The starting position. When it is not reached, the test itself never began."""
+        if self.expect(name, client, ex, own, other):
+            return
+        s = self.steps.pop()
+        self.steps.append(Step(s.name, s.expected, s.actual, BLOCKED))
+        raise Blocked("Stopped at the start: the setup buy filled, but the shares did not become saleable. "
+                      f'No sell of this test was placed, so it says nothing yet about "{self.title}"')
 
     def _oversold(self, client: str) -> bool:
         """More sold than bought today on one exchange: a new buy would first cover that, so the client is no clean start."""
@@ -1026,11 +1080,14 @@ class Run:
             p = self.gw.saleable(c)
             own, other = p if ex == "DSE" else (p[1], p[0])
             if MATURE <= other <= own <= other + MATURE:
+                why = self._no_netting(c, ex)
+                if why:
+                    seen.append(why)
+                    continue
                 self.matured(c, other)
                 if own < other + MATURE:
                     self.gw.buy_fill(c, other + MATURE - own, ex)
-                if not self.expect(f"Start: client {c}", c, ex, 2 * MATURE, MATURE):
-                    raise Blocked("The starting position was not reached")
+                self.start(f"Start: client {c}", c, ex, 2 * MATURE, MATURE)
                 return c
             seen.append(f"{c} is at {show(p)}")
         raise Blocked(f"No client can start 100 higher on {ex} than on the other exchange: {'; '.join(seen)}")
@@ -1083,7 +1140,7 @@ def sn01(r: Run, ex: str = "DSE") -> None:
 
 
 def sn02(r: Run, ex: str = "DSE") -> None:
-    c = r.fresh(main_first=ex == "DSE")
+    c = r.fresh(main_first=ex == "DSE", net_ex=ex)
     oid = r.sell(c, 80, ex, park=True)
     r.expect("1. Parked sell of 80", c, ex, 20, 20)
     r.gw.buy_fill(c, 50, ex)
@@ -1249,12 +1306,11 @@ def sn10(r: Run) -> None:
     top, low = q["DSE"].get("up", 0), q["CSE"].get("down", 0)
     if 0 < top <= low:
         raise Blocked(f"DSE can never have the best bid in this symbol today: its highest price is {top} and the lowest on CSE is {low}. Use another symbol")
-    c = r.fresh()
+    c = r.fresh(net_ex="CSE")
     if not r.gw.offers_bids(c):
         wait_for_dse_bid(r)
     r.gw.buy_fill(c, 100, "CSE")
-    if not r.expect("Start: 100 bought on CSE", c, "DSE", 100, 200):
-        return
+    r.start("Start: 100 bought on CSE", c, "DSE", 100, 200)
     r.mine += r.gw.offer_bids(c)
     wait_for_dse_bid(r)
     before = set(r.gw.orders(c))
@@ -1360,7 +1416,7 @@ def ex_allow_list(r: Run) -> None:
 
 def ex_netting_off(r: Run) -> None:
     r.needs_settings()
-    c = r.fresh()
+    c = r.fresh(net_ex="DSE")
     r.gw.set_mode("NONE")
     r.gw.buy_fill(c, 100, "DSE")
     r.expect("After buying 100", c, "DSE", 100, 100)
@@ -1776,7 +1832,7 @@ def run_console(driver) -> None:
     env = os.environ.get
     # The Priority tests need a symbol that can trade higher on DSE than on CSE; IDLC cannot
     d = dict(zip(("SN_SYMBOL", "SN_CLIENT", "SN_FRESH_CLIENTS", "SN_COUNTER_BUYER", "SN_COUNTER_SELLER"),
-                 ("CITYBANK", "01007", "37315", "34601", "00508") if all(s[0] in ("SN-10", "SN-11") for s in chosen) else ("IDLC", "34649", "", "00600", "00600")))
+                 ("CITYBANK", "01007", "37315,24922", "34601", "00508") if all(s[0] in ("SN-10", "SN-11") for s in chosen) else ("IDLC", "34649", "", "00600", "00600")))
     symbol = ask(f"Symbol (ENTER={env('SN_SYMBOL', d['SN_SYMBOL'])}): ", env("SN_SYMBOL", d["SN_SYMBOL"])).upper()
     symbol = symbol if "." in symbol else f"{symbol}.PUBLIC"
     main = ask(f"Main client, holding at least 100 shares (ENTER={env('SN_CLIENT', d['SN_CLIENT'])}): ", env("SN_CLIENT", d["SN_CLIENT"]))
