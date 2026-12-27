@@ -1988,13 +1988,37 @@ public class Scrip_Netting_QA {
         if ("3".equals(ch)) printSerials();
         String ids = "2".equals(ch) ? "ALL" : "4".equals(ch) ? BEFORE_OPEN : "5".equals(ch) ? "SN-10,SN-11"
                 : prompt(driver, sc, "Serial numbers, in the order to run them (comma separated): ", "");
+        live(driver, sc, ids);
+    }
+
+    /** Main menu choice 9: the SN-03 auto test and the two Priority sell tests in one place. */
+    public static void autoTests(WebDriver driver, Scanner sc) {
+        System.out.println("\n=== 9. SCRIP NETTING AUTO TESTS (REAL orders) ===");
+        System.out.println("  1. SN-03: 34649 IDLC, sell 150 and cancel, 20 rounds. Starts at once");
+        System.out.println("  2. SN-10: Priority sell of 80, the rest moves to CSE");
+        System.out.println("  3. SN-11: Priority sell of 80 and modify 10 to 90 at the same moment, 20 rounds");
+        System.out.println("  4. SN-10, then SN-11");
+        System.out.println("  0. Back [ENTER=Default]");
+        String ch = prompt(driver, sc, "Enter Choice (0-4, ENTER=0): ", "0"); // no answer must not place orders
+        switch (ch) {
+            case "0" -> { }
+            case "1" -> Scrip_Netting_SN03.main(driver, sc);
+            case "2" -> live(driver, sc, "SN-10");
+            case "3" -> live(driver, sc, "SN-11");
+            case "4" -> live(driver, sc, "SN-10,SN-11");
+            default -> System.out.println("[SCRIP NETTING] '" + ch + "' is not on the list. No orders were placed.");
+        }
+    }
+
+    /** Asks for the clients and a YES, then runs the chosen tests with real orders. */
+    private static void live(WebDriver driver, Scanner sc, String ids) {
         List<Scenario> chosen = ids.isEmpty() ? List.of() : pick(ids);
         if (chosen.isEmpty()) {
             System.out.println("[SCRIP NETTING QA] No scenario matches that choice.");
             return;
         }
         // The Priority tests need a symbol that can trade higher on DSE than on CSE; IDLC cannot
-        boolean pri = "5".equals(ch);
+        boolean pri = chosen.stream().allMatch(s -> Set.of("SN-10", "SN-11").contains(s.id));
         String symbol = prompt(driver, sc, "Symbol (ENTER=" + env("SN_SYMBOL", pri ? "CITYBANK" : "IDLC") + "): ", env("SN_SYMBOL", pri ? "CITYBANK" : "IDLC")).toUpperCase(Locale.ROOT);
         if (!symbol.contains(".")) symbol += ".PUBLIC";
         String client = prompt(driver, sc, "Main client, holding at least 100 shares (ENTER=" + env("SN_CLIENT", pri ? "01007" : "34649") + "): ", env("SN_CLIENT", pri ? "01007" : "34649"));

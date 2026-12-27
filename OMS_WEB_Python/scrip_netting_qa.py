@@ -1776,7 +1776,7 @@ def run_console(driver) -> None:
     env = os.environ.get
     # The Priority tests need a symbol that can trade higher on DSE than on CSE; IDLC cannot
     d = dict(zip(("SN_SYMBOL", "SN_CLIENT", "SN_FRESH_CLIENTS", "SN_COUNTER_BUYER", "SN_COUNTER_SELLER"),
-                 ("CITYBANK", "01007", "37315", "34601", "00508") if ch == "5" else ("IDLC", "34649", "", "00600", "00600")))
+                 ("CITYBANK", "01007", "37315", "34601", "00508") if all(s[0] in ("SN-10", "SN-11") for s in chosen) else ("IDLC", "34649", "", "00600", "00600")))
     symbol = ask(f"Symbol (ENTER={env('SN_SYMBOL', d['SN_SYMBOL'])}): ", env("SN_SYMBOL", d["SN_SYMBOL"])).upper()
     symbol = symbol if "." in symbol else f"{symbol}.PUBLIC"
     main = ask(f"Main client, holding at least 100 shares (ENTER={env('SN_CLIENT', d['SN_CLIENT'])}): ", env("SN_CLIENT", d["SN_CLIENT"]))
