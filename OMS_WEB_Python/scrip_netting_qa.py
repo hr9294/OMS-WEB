@@ -19,6 +19,7 @@ Live settings (environment variables or prompts):
   SN_COUNTER_BUYER, SN_COUNTER_SELLER     clients that take the other side when a fill is needed
   OMS_USERNAME_2, OMS_PASSWORD_2          second browser login; without it the second browser shares the first session
   SN_MARKET_OPEN, SN_MARKET_CLOSE         Dhaka time, default 10:00 and 14:20
+  SN_WAIT_MIN                             minutes SN-10 waits for DSE to have the best bid for fewer than 80 shares, default 10
 """
 import csv
 import json
@@ -103,6 +104,7 @@ class SimGateway:
         self.mode, self.allowed, self.parking, self.is_open, self.seq = "INDIVIDUAL", None, False, True, 0
         self.mature = MATURE
         self.dse_bid_qty, self.best_ask_qty, self.rejected_modify = 30, 20, set()
+        self.late_bid = 0  # how many quote reads show a DSE bid that is too big for SN-10
 
     def _orders(self, client: str) -> Dict[str, Order]:
         return self.book.setdefault(client, {})
@@ -202,6 +204,14 @@ class SimGateway:
     def netting(self, client: str, oid: str) -> str:
         return self.flags[oid]
 
+    def offers_bids(self, client: str) -> bool:
+        """True when a counterparty can place the bids that a Priority sell by this client needs."""
+        return False
+
+    def offer_bids(self, client: str) -> List[Tuple[str, str]]:
+        """Adds the missing bids: 30 on DSE and 80 on CSE. Returns client and order id of each."""
+        return []
+
     def race(self, client: str, qty: float, ex: str, oid: str, new_qty: float) -> Tuple[Outcome, Outcome]:
         if "SN-06" in self.bugs or "SN-11" in self.bugs:
             o = self._orders(client)[oid]
@@ -214,7 +224,8 @@ class SimGateway:
         return self.place(client, "SELL", qty, ex), mod
 
     def quotes(self) -> Dict[str, Dict[str, float]]:
-        return {"DSE": {"bid": 100.0, "bidQty": self.dse_bid_qty, "ask": 100.1, "askQty": self.best_ask_qty},
+        self.late_bid -= 1
+        return {"DSE": {"bid": 100.0, "bidQty": 500 if self.late_bid >= 0 else self.dse_bid_qty, "ask": 100.1, "askQty": self.best_ask_qty},
                 "CSE": {"bid": 99.9, "bidQty": 1000, "ask": 100.2, "askQty": 1000}}
 
     def cash(self, client: str) -> float:
@@ -709,6 +720,28 @@ class LiveGateway:
                 self.cancel(client, r.order_id)
             raise
 
+    def offers_bids(self, client: str) -> bool:
+        return self.buyer not in ("", client)
+
+    def offer_bids(self, client: str) -> List[Tuple[str, str]]:
+        placed: List[Tuple[str, str]] = []
+        if not self.offers_bids(client):
+            return placed
+        for ex, qty in (("DSE", 30), ("CSE", 80)):
+            q = self.quotes()[ex]
+            if q["bid"] and (0 < q["bidQty"] < 80 if ex == "DSE" else q["bidQty"] >= 80):
+                continue
+            o = self.place(self.buyer, "BUY", qty, ex, TOUCH)
+            if o.order_id:
+                placed.append((self.buyer, o.order_id))
+            if o.ok:
+                continue
+            for _, oid in placed:
+                if self.orders(self.buyer)[oid].is_open:
+                    self.cancel(self.buyer, oid)
+            raise Blocked(f"Client {self.buyer} could not place the {ex} bid: {o.reason}")
+        return placed
+
     def _second(self) -> Browser:
         if self.second:
             return self.second
@@ -961,14 +994,16 @@ class Run:
     def _idle(self, client: str) -> bool:
         return not any(o.is_open for o in self.gw.orders(client).values())
 
-    def fresh(self, not_this: str = "", main_first: bool = False) -> str:
-        """A client with equal saleable of at least 100 that has not traded today. The main client is kept for the 200 / 100 tests."""
+    def fresh(self, not_this: str = "", main_first: bool = False, sold_ok: bool = False) -> str:
+        """A client with equal saleable of at least 100 that has not traded today. The main client is kept for the 200 / 100 tests.
+        sold_ok also takes a client that only sold today, for tests that ask for no buy today."""
         pool = [self.setup.main] + self.setup.fresh if main_first else self.setup.fresh + [self.setup.main]
         for c in dict.fromkeys(pool):
             if c == not_this:
                 continue
             dse, cse = self.gw.saleable(c)
-            if dse == cse >= MATURE and not any(o.filled or o.is_open for o in self.gw.orders(c).values()):
+            if dse == cse >= MATURE and not any(
+                    o.is_open or (o.filled and not (sold_ok and o.side == "SELL")) for o in self.gw.orders(c).values()):
                 self.matured(c, dse)
                 return c
         raise Blocked("This needs a client with at least 100 shares and no trades today in this symbol. Add one to the other clients")
@@ -1192,20 +1227,36 @@ def wait_moved(r: Run, c: str, before: set, side: str, first_ex: str) -> Optiona
     return None
 
 
+def wait_for_dse_bid(r: Run) -> None:
+    """SN-10 only works while DSE has the best bid for fewer than 80 shares, so wait for that moment."""
+    minutes = float(os.environ.get("SN_WAIT_MIN") or 10)
+    for n in range(max(1, int(minutes * 30))):
+        r.needs_open()
+        q = r.gw.quotes()
+        dse, cse = q["DSE"], q["CSE"]
+        if dse["bid"] > cse["bid"] > 0 and 0 < dse["bidQty"] < 80:
+            return
+        now = f"DSE bid {dse['bid']} for {dse['bidQty']:g}, CSE bid {cse['bid']}"
+        if r.gw.live and n % 15 == 0:
+            print(f"  Waiting for DSE to have the best bid, for fewer than 80 shares. Now: {now}")
+        r.gw.pause(2)
+    raise Blocked(f"DSE did not have the best bid for fewer than 80 shares within {minutes:g} minutes ({now})")
+
+
 def sn10(r: Run) -> None:
     r.needs_open()
+    q = r.gw.quotes()
+    top, low = q["DSE"].get("up", 0), q["CSE"].get("down", 0)
+    if 0 < top <= low:
+        raise Blocked(f"DSE can never have the best bid in this symbol today: its highest price is {top} and the lowest on CSE is {low}. Use another symbol")
     c = r.fresh()
-
-    def bid_ok() -> bool:
-        q = r.gw.quotes()
-        return q["DSE"]["bid"] > q["CSE"]["bid"] > 0 and 0 < q["DSE"]["bidQty"] < 80
-    if not bid_ok():
-        raise Blocked("DSE must have the best bid, for fewer than 80 shares")
+    if not r.gw.offers_bids(c):
+        wait_for_dse_bid(r)
     r.gw.buy_fill(c, 100, "CSE")
     if not r.expect("Start: 100 bought on CSE", c, "DSE", 100, 200):
         return
-    if not bid_ok():
-        raise Blocked("The DSE bid changed during the setup buy")
+    r.mine += r.gw.offer_bids(c)
+    wait_for_dse_bid(r)
     before = set(r.gw.orders(c))
     r.own(c, r.gw.place(c, "SELL", 80, "Priority"), "Priority sell of 80")
     moved = wait_moved(r, c, before, "SELL", "DSE")
@@ -1229,20 +1280,24 @@ def sn10(r: Run) -> None:
 
 def sn11(r: Run) -> None:
     r.needs_open()
-    done = 0
+    done = sell_won = modify_won = 0
     for n in range(1, REPEATS + 1):
         try:
-            c = r.fresh()
+            c = r.fresh(sold_ok=True)
         except Blocked:
             if not done:
                 raise
             break
+        before = set(r.gw.orders(c))
+        r.mine += r.gw.offer_bids(c)
         oid = r.sell(c, 10, "DSE")
-        sell, _ = r.gw.race(c, 80, "Priority", oid, 90 + r.extra[c])  # each fits alone, both together do not
+        sell, mod = r.gw.race(c, 80, "Priority", oid, 90 + r.extra[c])  # each fits alone, both together do not
         if sell.order_id:
             r.mine.append((c, sell.order_id))
+        sell_won += sell.ok
+        modify_won += mod.ok
         r.gw.pause(3)
-        sells = [o for o in r.gw.orders(c).values() if o.side == "SELL"]
+        sells = [o for i, o in r.gw.orders(c).items() if i not in before]
         r.mine += [(c, o.id) for o in sells if o.is_open]
         used = sum(o.held for o in sells)
         r.check(f"Round {n}: open plus filled sells", f"<= {100 + r.extra[c]:g}", f"{used:g}", used <= 100 + r.extra[c])
@@ -1254,7 +1309,11 @@ def sn11(r: Run) -> None:
         if r.status == FAIL:
             break
     if done < REPEATS and r.status != FAIL:
-        r.forced, r.note = REVIEW, f"{done} of {REPEATS} rounds ran. Each filled round needs another client in SN_FRESH_CLIENTS"
+        r.forced = REVIEW
+        r.note = f"{r.note} {done} of {REPEATS} rounds ran. Each round can use up 80 shares, so add clients or use one with more.".strip()
+    if sell_won + modify_won < done and r.status != FAIL:
+        r.forced = REVIEW  # a round where neither got through proves nothing
+    r.note = f"{r.note} In {done} rounds the new sell got through {sell_won} times and the modify {modify_won} times.".strip()
 
 
 # --- extra areas ---
@@ -1596,6 +1655,14 @@ def test_scrip_netting_qa_offline(verbose: bool = False) -> bool:
     missed = [f"bug {b} was not caught by {s}" for b, s in bugs
               if any(_simulate(s, (b,), m).status != FAIL for m in (MATURE, BIG))]
     print(f"  Broken broker  : {len(bugs) - len(missed)}/{len(bugs)} injected bugs are caught")
+    for late, want in ((3, PASS), (10 ** 6, BLOCKED)):  # SN-10 waits for the DSE bid, and trades nothing when it never comes
+        gw = SimGateway()
+        gw.late_bid = late
+        r = run_one(gw, Setup("N0", ["N1"]), "SN-10", "", sn10)
+        if r.status != want or (want == BLOCKED and gw.seq):
+            missed.append(f"SN-10 gave {r.status} instead of {want} while waiting for the DSE bid")
+    if [s[0] for s in pick("11,10,4,SN-10")] != ["SN-11", "SN-10", "SN-04 A", "SN-04 B"] or serials()[11] != "EX-01" or serials()[17] != "CC-01":
+        missed.append("the serial numbers do not pick the right tests")
     walks = [s for s in range(200) if not _random_walk(s)]
     print(f"  Random orders  : {200 - len(walks)}/200 random sequences keep the rules")
     failures += missed + [f"random sequence {s} broke a rule" for s in walks]
@@ -1632,12 +1699,31 @@ def _save_csv(runs: List[Run]) -> str:
     return path
 
 
+def serials() -> List[str]:
+    """Serial 1 is SN-01, 10 is SN-10, 11 is SN-11, then EX-01 (12) to EX-06 and CC-01 (18) to CC-11."""
+    return list(dict.fromkeys(s[0][:5] for s in SCENARIOS))
+
+
+def print_serials() -> None:
+    print("\n  Serial  ID      Test")
+    for n, sid in enumerate(serials(), 1):
+        print(f"  {n:>4}    {sid}   {' / '.join(s[1] for s in SCENARIOS if s[0][:5] == sid)}")
+
+
 def pick(choice: str) -> List[Tuple[str, str, Callable[[Run], None]]]:
-    """'ALL', or a comma list of ids. SN-04 picks both A and B; EX-01 picks all CSE repeats."""
+    """'ALL', or a comma list of serial numbers or ids, run in the order typed. SN-04 picks both A and B; EX-01 all CSE repeats."""
     wanted = [w.strip().upper() for w in choice.split(",") if w.strip()]
     if not wanted or "ALL" in wanted:
         return SCENARIOS
-    return [s for s in SCENARIOS if any(s[0] == w or s[0].startswith(w + " ") for w in wanted)]
+    numbers, out = serials(), []
+    for w in wanted:
+        sid = numbers[int(w) - 1] if w.isdecimal() and 0 < int(w) <= len(numbers) else w
+        found = [s for s in SCENARIOS if s[0] == sid or s[0].startswith(sid + " ")]
+        if not found:
+            print(f"[SCRIP NETTING QA] '{w}' is not a serial number or id on the list.")
+            return []
+        out += [s for s in found if s not in out]
+    return out
 
 
 def run_live(driver, scenarios, setup: Setup, gw: LiveGateway) -> List[Run]:
@@ -1670,34 +1756,42 @@ def run_console(driver) -> None:
     print("\n=== 5. SCRIP NETTING QA (SN-01..SN-11, EXTRA AREAS, CORNER CASES) ===")
     print("  1. Offline self-test, no orders [ENTER=Default]")
     print("  2. Live: run everything in serial order, SN-01 first")
-    print("  3. Live: choose scenarios, for example SN-01,SN-02,SN-03")
+    print("  3. Live: choose from the serial list, for example 10,11")
     print("  4. Live: before-open and next-day checks (SN-08, EX-06, EX-02)")
+    print("  5. Live: Priority sell tests, SN-10 then SN-11")
     print("  0. Back")
-    ch = ask("Enter Choice (0-4, ENTER=1): ", "1")
+    ch = ask("Enter Choice (0-5, ENTER=1): ", "1")
     if ch == "0":
         return
-    if ch not in ("2", "3", "4") or driver is None:
+    if ch not in ("2", "3", "4", "5") or driver is None:
         test_scrip_netting_qa_offline(verbose=True)
         return
-    ids = "ALL" if ch == "2" else ",".join(BEFORE_OPEN) if ch == "4" else ask("Scenario ids (comma separated): ", "")
+    if ch == "3":
+        print_serials()
+    ids = {"2": "ALL", "4": ",".join(BEFORE_OPEN), "5": "SN-10,SN-11"}.get(ch) or ask("Serial numbers, in the order to run them (comma separated): ", "")
     chosen = pick(ids) if ids else []
     if not chosen:
         print("[SCRIP NETTING QA] No scenario matches that choice.")
         return
     env = os.environ.get
-    symbol = ask(f"Symbol (ENTER={env('SN_SYMBOL', 'IDLC')}): ", env("SN_SYMBOL", "IDLC")).upper()
+    # The Priority tests need a symbol that can trade higher on DSE than on CSE; IDLC cannot
+    d = dict(zip(("SN_SYMBOL", "SN_CLIENT", "SN_FRESH_CLIENTS", "SN_COUNTER_BUYER", "SN_COUNTER_SELLER"),
+                 ("CITYBANK", "01007", "37315", "34601", "00508") if ch == "5" else ("IDLC", "34649", "", "00600", "00600")))
+    symbol = ask(f"Symbol (ENTER={env('SN_SYMBOL', d['SN_SYMBOL'])}): ", env("SN_SYMBOL", d["SN_SYMBOL"])).upper()
     symbol = symbol if "." in symbol else f"{symbol}.PUBLIC"
-    main = ask(f"Main client, holding at least 100 shares (ENTER={env('SN_CLIENT', '34649')}): ", env("SN_CLIENT", "34649"))
+    main = ask(f"Main client, holding at least 100 shares (ENTER={env('SN_CLIENT', d['SN_CLIENT'])}): ", env("SN_CLIENT", d["SN_CLIENT"]))
     if not main:
         print("[SCRIP NETTING QA] A main client is required.")
         return
-    fresh = [x.strip() for x in ask("Other clients with at least 100 shares and no trades today, comma separated: ", env("SN_FRESH_CLIENTS", "")).split(",") if x.strip()]
+    fresh = [x.strip() for x in ask(f"Other clients with at least 100 shares and no trades today, comma separated (ENTER={env('SN_FRESH_CLIENTS', d['SN_FRESH_CLIENTS']) or 'none'}): ",
+                                         env("SN_FRESH_CLIENTS", d["SN_FRESH_CLIENTS"])).split(",") if x.strip()]
     foreign = ask("Foreign (type F) client with at least 100 shares: ", env("SN_FOREIGN_CLIENT", ""))
-    buyer = ask(f"Counterparty that buys (ENTER={env('SN_COUNTER_BUYER', '00600')}): ", env("SN_COUNTER_BUYER", "00600"))
-    seller = ask(f"Counterparty that sells (ENTER={env('SN_COUNTER_SELLER', '00600')}): ", env("SN_COUNTER_SELLER", "00600"))
+    buyer = ask(f"Counterparty that buys (ENTER={env('SN_COUNTER_BUYER', d['SN_COUNTER_BUYER'])}): ", env("SN_COUNTER_BUYER", d["SN_COUNTER_BUYER"]))
+    seller = ask(f"Counterparty that sells (ENTER={env('SN_COUNTER_SELLER', d['SN_COUNTER_SELLER'])}): ", env("SN_COUNTER_SELLER", d["SN_COUNTER_SELLER"]))
     settings = ask("Allow RMS setting changes? They affect everyone on this server (1=YES, ENTER=NO): ", "0") == "1"
     pwd = ask("RMS password (ENTER=12345): ", "12345") if settings else "12345"
-    print(f"\n[CONFIRM] {len(chosen)} scenario(s) will place, modify and cancel REAL orders on {config.BASE_URL}")
+    print(f"\n  Run order: {', '.join(s[0] for s in chosen)}")
+    print(f"[CONFIRM] {len(chosen)} scenario(s) will place, modify and cancel REAL orders on {config.BASE_URL}")
     print(f"          Symbol {symbol} | clients {', '.join([main] + fresh)} | foreign {foreign or '-'} | counterparties {buyer or '-'} / {seller or '-'}")
     if ask("Type YES to start: ", "") != "YES":
         print("[SCRIP NETTING QA] Not started. No orders were placed.")
